@@ -165,6 +165,7 @@ class BatchRunner:
             system_prompt=self._system_prompt,
             max_loops=agent_config.get('max_loops', 10),
             max_token_budget=agent_config.get('max_token_budget', 128000),
+            min_search_rounds=agent_config.get('min_search_rounds', 2),
             verbose=self.verbose
         )
     

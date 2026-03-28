@@ -90,6 +90,18 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
             }
         }
     
+    @staticmethod
+    def _rank_sentences(sentences: List[str], matched_keywords: List[str], limit: int = 5) -> List[str]:
+        """Rank matched sentences by number of distinct keywords they contain (descending)."""
+        scored = []
+        for sentence in sentences:
+            sentence_lower = sentence.lower()
+            kw_count = sum(1 for kw in matched_keywords if kw.lower() in sentence_lower)
+            if kw_count > 0:
+                scored.append((kw_count, sentence))
+        scored.sort(key=lambda x: -x[0])
+        return [s for _, s in scored[:limit]]
+
     def execute(self, context: 'AgentContext', keywords: List[str], top_k: int = 5) -> Tuple[str, Dict[str, Any]]:
         top_k = min(top_k, 20)
         
@@ -111,17 +123,12 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
             
             if total_score > 0:
                 sentences = self._split_sentences(text)
-                matched_sentences = []
-                
-                for sentence in sentences:
-                    sentence_lower = sentence.lower()
-                    if any(keyword.lower() in sentence_lower for keyword in matches):
-                        matched_sentences.append(sentence)
+                matched_sentences = self._rank_sentences(sentences, matches, limit=5)
                 
                 scored_chunks.append({
                     'chunk_id': chunk_id,
                     'score': total_score,
-                    'matched_sentences': matched_sentences[:5],
+                    'matched_sentences': matched_sentences,
                     'keywords_found': matches
                 })
         
@@ -135,11 +142,12 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
         
         result_parts = []
         for item in top_chunks:
+            kw_info = f"(matched: {', '.join(item['keywords_found'])})"
             if item['matched_sentences']:
                 matched_text = "... " + " ... ".join(item['matched_sentences']) + " ..."
             else:
                 matched_text = "(no exact sentence match)"
-            result_parts.append(f"Chunk ID: {item['chunk_id']}, Matched keywords in chunk: {matched_text}")
+            result_parts.append(f"Chunk ID: {item['chunk_id']} {kw_info}, Snippets: {matched_text}")
         
         tool_result = "\n\n".join(result_parts)
         

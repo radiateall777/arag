@@ -6,6 +6,9 @@ from typing import Any, Dict, List, Optional
 import requests
 import tiktoken
 
+from dotenv import load_dotenv
+load_dotenv()
+
 
 class LLMClient:
     """Unified LLM client for OpenAI-compatible APIs."""

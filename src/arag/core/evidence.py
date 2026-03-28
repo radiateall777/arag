@@ -70,24 +70,44 @@ class EvidenceBuilder:
     # Maximum number of evidence sentences to keep per chunk per sub-query.
     MAX_PER_CHUNK_PER_SQ = 3
 
+    # If a new evidence sentence has cosine similarity ≥ this value with any
+    # existing evidence sentence, it is considered a near-duplicate and
+    # filtered out (not deposited).
+    DEFAULT_REDUNDANCY_THRESHOLD = 0.9
+
     def __init__(
         self,
         embedding_model,
         threshold: float = None,
+        redundancy_threshold: float = None,
     ):
         """
         Args:
             embedding_model: A SentenceTransformer model instance (shared
                 with SemanticSearchTool to avoid duplicate loading).
             threshold: Cosine similarity threshold for evidence extraction.
+            redundancy_threshold: Cosine similarity above which a new
+                evidence sentence is treated as a near-duplicate of an
+                existing one and filtered out.
         """
         self.embedding_model = embedding_model
         self.threshold = threshold or self.DEFAULT_THRESHOLD
+        self.redundancy_threshold = (
+            redundancy_threshold
+            if redundancy_threshold is not None
+            else self.DEFAULT_REDUNDANCY_THRESHOLD
+        )
         self._lock = threading.Lock()
 
         # Cache: sub-query text → embedding (computed lazily)
         self._subquery_embeddings: Optional[np.ndarray] = None
         self._cached_subqueries: Optional[List[str]] = None
+
+        # Incremental cache of evidence sentence embeddings.
+        # Keeps normalised embeddings for every sentence already in the
+        # evidence bank so we never re-encode them.
+        self._evidence_emb_cache: Optional[np.ndarray] = None  # (N, dim)
+        self._evidence_emb_count: int = 0  # rows cached so far
 
     # ── Public API ───────────────────────────────────────────────────
 
@@ -128,13 +148,43 @@ class EvidenceBuilder:
         for sq_idx in range(len(subqueries)):
             # Similarities of all sentences against this sub-query
             sims = sim_matrix[:, sq_idx]
+            
+            gap_type = context.get_subquery_classification(sq_idx)
+            if gap_type == "bridge_gap":
+                # s2: Consistency with known evidence chain
+                if context.evidence_bank:
+                    evidence_sentences = [e.sentence for e in context.evidence_bank]
+                    with self._lock:
+                        evidence_embeddings = self.embedding_model.encode(
+                            evidence_sentences, normalize_embeddings=True, show_progress_bar=False
+                        )
+                    mean_ev_emb = np.mean(evidence_embeddings, axis=0)
+                    mean_ev_emb_norm = np.linalg.norm(mean_ev_emb)
+                    if mean_ev_emb_norm > 0:
+                        mean_ev_emb = mean_ev_emb / mean_ev_emb_norm
+                    s2 = np.dot(sent_embeddings, mean_ev_emb)
+                else:
+                    s2 = np.zeros_like(sims)
+                    
+                # s3: Next Hop Connection
+                if sq_idx + 1 < len(subqueries):
+                    s3 = sim_matrix[:, sq_idx + 1]
+                else:
+                    s3 = np.zeros_like(sims)
+                    
+                # Bridge Utility weighting
+                w1, w2, w3 = 0.5, 0.2, 0.3
+                utility_scores = (w1 * sims) + (w2 * s2) + (w3 * s3)
+                eval_scores = utility_scores
+            else:
+                eval_scores = sims
 
             # Find sentences above threshold, sorted by similarity desc
-            above = np.where(sims >= self.threshold)[0]
+            above = np.where(eval_scores >= self.threshold)[0]
             if len(above) == 0:
                 continue
 
-            ranked = above[np.argsort(sims[above])[::-1]]
+            ranked = above[np.argsort(eval_scores[above])[::-1]]
             top_indices = ranked[: self.MAX_PER_CHUNK_PER_SQ]
 
             for sent_idx in top_indices:
@@ -142,20 +192,117 @@ class EvidenceBuilder:
                     sentence=sentences[sent_idx],
                     chunk_id=str(chunk_id),
                     subquery_idx=sq_idx,
-                    similarity=float(sims[sent_idx]),
+                    similarity=float(eval_scores[sent_idx]),
+                    metadata={"base_sim": float(sims[sent_idx])} if gap_type == "bridge_gap" else {}
                 )
                 new_evidence.append(entry)
+
+        # ── Redundancy filtering ──────────────────────────────────────
+        attempted_count = len(new_evidence)
+        redundant_count = 0
+
+        if new_evidence and context.evidence_bank:
+            new_texts = [e.sentence for e in new_evidence]
+            with self._lock:
+                new_embs = self.embedding_model.encode(
+                    new_texts, normalize_embeddings=True, show_progress_bar=False
+                )
+
+            existing_embs = self._get_evidence_bank_embeddings(context)
+
+            if existing_embs is not None and len(existing_embs) > 0:
+                # (num_new, num_existing)
+                dup_sim = np.dot(new_embs, existing_embs.T)
+                max_dup_sim = np.max(dup_sim, axis=1)
+
+                novel_evidence: List[EvidenceEntry] = []
+                novel_embs_list: List[np.ndarray] = []
+                for i, entry in enumerate(new_evidence):
+                    if max_dup_sim[i] >= self.redundancy_threshold:
+                        redundant_count += 1
+                    else:
+                        novel_evidence.append(entry)
+                        novel_embs_list.append(new_embs[i])
+                new_evidence = novel_evidence
+
+                # Extend the embedding cache with the novel entries
+                if novel_embs_list:
+                    novel_block = np.stack(novel_embs_list)
+                    self._evidence_emb_cache = np.vstack(
+                        [self._evidence_emb_cache, novel_block]
+                    ) if self._evidence_emb_cache is not None else novel_block
+                    self._evidence_emb_count += len(novel_embs_list)
+            else:
+                # No existing embeddings — all are novel; seed the cache
+                self._evidence_emb_cache = new_embs
+                self._evidence_emb_count = len(new_embs)
+        elif new_evidence:
+            # First deposit ever — seed the embedding cache
+            new_texts = [e.sentence for e in new_evidence]
+            with self._lock:
+                new_embs = self.embedding_model.encode(
+                    new_texts, normalize_embeddings=True, show_progress_bar=False
+                )
+            self._evidence_emb_cache = new_embs
+            self._evidence_emb_count = len(new_embs)
+
+        # Record per-deposit redundancy statistics
+        context.add_evidence_deposit_stats({
+            "chunk_id": str(chunk_id),
+            "attempted": attempted_count,
+            "redundant": redundant_count,
+            "deposited": len(new_evidence),
+        })
 
         # Deposit into context
         for entry in new_evidence:
             context.add_evidence(entry)
 
         logger.debug(
-            "Extracted %d evidence entries from chunk %s", len(new_evidence), chunk_id
+            "Extracted %d evidence entries from chunk %s "
+            "(%d redundant filtered)",
+            len(new_evidence), chunk_id, redundant_count,
         )
         return new_evidence
 
     # ── Internal helpers ─────────────────────────────────────────────
+
+    def _get_evidence_bank_embeddings(
+        self, context: "AgentContext"
+    ) -> Optional[np.ndarray]:
+        """Return normalised embeddings for every sentence in the evidence bank.
+
+        Uses an incremental cache: only encodes sentences added since the last
+        call, then appends them to the cached matrix.
+        """
+        bank = context.evidence_bank
+        if not bank:
+            return None
+
+        current_count = len(bank)
+        cached = self._evidence_emb_count
+
+        if self._evidence_emb_cache is not None and cached >= current_count:
+            return self._evidence_emb_cache[:current_count]
+
+        # Encode only the new tail
+        new_sentences = [e.sentence for e in bank[cached:]]
+        if not new_sentences:
+            return self._evidence_emb_cache
+
+        with self._lock:
+            new_embs = self.embedding_model.encode(
+                new_sentences, normalize_embeddings=True, show_progress_bar=False
+            )
+
+        if self._evidence_emb_cache is not None:
+            self._evidence_emb_cache = np.vstack(
+                [self._evidence_emb_cache, new_embs]
+            )
+        else:
+            self._evidence_emb_cache = new_embs
+        self._evidence_emb_count = current_count
+        return self._evidence_emb_cache
 
     def _get_subquery_embeddings(self, subqueries: List[str]) -> np.ndarray:
         """Compute and cache sub-query embeddings."""

@@ -279,9 +279,9 @@ def main():
     
     # Create LLM client from environment variables
     llm_client = LLMClient(
-        model=os.getenv('ARAG_MODEL', 'gpt-4o-mini'),
-        api_key=os.getenv('ARAG_API_KEY'),
-        base_url=os.getenv('ARAG_BASE_URL', 'https://api.openai.com/v1')
+        model=os.getenv('EVAL_MODEL', 'gpt-4o-mini'),
+        api_key=os.getenv('EVAL_API_KEY'),
+        base_url=os.getenv('EVAL_BASE_URL', 'https://api.openai.com/v1')
     )
     
     evaluator = Evaluator(llm_client, args.predictions)

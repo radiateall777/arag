@@ -1,0 +1,34 @@
+# ARAG Configuration Example
+# API credentials should be set via environment variables:
+#   ARAG_API_KEY, ARAG_BASE_URL, ARAG_MODEL
+
+llm:
+  # Model settings (can override env vars)
+  model: "gpt-4o-mini"
+  # api_key: "your-api-key"
+  # base_url: "https://api.openai.com/v1"
+  temperature: 0.0
+  max_tokens: 16384
+  # reasoning_effort: "medium"  # For reasoning models (o1, etc.)
+
+embedding:
+  # HuggingFace model name or local model path
+  # We use Qwen3-Embedding-0.6B in our paper
+  model: "Qwen/Qwen3-Embedding-0.6B"
+  # model: "/path/to/local/Qwen3-Embedding-0.6B"
+  device: "cuda:0"  # or "cpu"
+  batch_size: 16
+
+agent:
+  max_loops: 15
+  max_token_budget: 128000
+  min_search_rounds: 3  # Minimum search+read rounds before allowing final answer
+  verbose: false
+
+data:
+  chunks_file: "/home/zrb/4/arag/data/musique/chunks.json"
+  questions_file: "/home/zrb/4/arag/data/musique/questions.json"
+  index_dir: "/home/zrb/4/arag/data/musique/index"
+
+output:
+  results_dir: "results/"
