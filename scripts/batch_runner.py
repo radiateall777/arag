@@ -5,8 +5,9 @@ Batch Runner for ARAG - Supports concurrent execution and checkpoint resume.
 Usage:
     python scripts/batch_runner.py \
         --config configs/example.yaml \
-        --questions data/questions.json \
-        --output results/
+        --questions data/novel/questions.json \
+        --output results/ \
+        --limit 50
 """
 
 import os
@@ -52,8 +53,8 @@ class BatchRunner:
         
         self.questions = self._load_questions()
         
-        # Pre-initialize shared tools (load embedding model only once)
-        self._shared_tools = self._init_shared_tools()
+        # We defer initialization of shared tools until we have an LLM client
+        self._shared_tools = None
         
         # Load system prompt once
         prompt_file = Path(__file__).parent.parent / "src/arag/agent/prompts/default.txt"
@@ -62,7 +63,7 @@ class BatchRunner:
         else:
             self._system_prompt = "You are a helpful assistant."
     
-    def _init_shared_tools(self) -> ToolRegistry:
+    def _init_shared_tools(self, client: LLMClient) -> ToolRegistry:
         """Initialize shared tools (embedding model loaded only once)."""
         data_config = self.config.get('data', {})
         chunks_file = data_config.get('chunks_file', 'data/chunks.json')
@@ -70,22 +71,47 @@ class BatchRunner:
         
         tools = ToolRegistry()
         tools.register(KeywordSearchTool(chunks_file=chunks_file))
-        tools.register(ReadChunkTool(chunks_file=chunks_file))
+        
+        # We need an embedding model for both SemanticSearch and the new ReadChunk MMR pipeline
+        embedding_model = None
         
         # Add semantic search if index exists
         index_file = Path(index_dir) / "sentence_index.pkl"
         if index_file.exists():
             embedding_config = self.config.get('embedding', {})
             print(f"Loading embedding model: {embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
-            tools.register(SemanticSearchTool(
+            semantic_search = SemanticSearchTool(
                 chunks_file=chunks_file,
                 index_dir=index_dir,
                 model_name=embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
                 device=embedding_config.get('device')
-            ))
+            )
+            tools.register(semantic_search)
+            embedding_model = semantic_search.embedding_model
             print("Embedding model loaded successfully!")
         else:
             print(f"Warning: Index not found at {index_file}, semantic search disabled")
+            # If no semantic search but we still need embedding for ReadChunk MMR
+            try:
+                from sentence_transformers import SentenceTransformer
+                embedding_config = self.config.get('embedding', {})
+                print(f"Loading embedding model for ReadChunk MMR: {embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
+                embedding_model = SentenceTransformer(
+                    embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
+                    device=embedding_config.get('device')
+                )
+            except ImportError:
+                print("Warning: sentence-transformers not installed, ReadChunk MMR won't work properly")
+        
+        tools.register(ReadChunkTool(
+            chunks_file=chunks_file,
+            llm_client=client,
+            embedding_model=embedding_model
+        ))
+        
+        return tools
+        
+
         
         return tools
     
@@ -143,6 +169,9 @@ class BatchRunner:
         )
         
         agent_config = self.config.get('agent', {})
+        
+        if self._shared_tools is None:
+            self._shared_tools = self._init_shared_tools(client)
         
         return BaseAgent(
             llm_client=client,

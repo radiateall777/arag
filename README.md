@@ -312,12 +312,17 @@ client = LLMClient(
 # Setup tools
 tools = ToolRegistry()
 tools.register(KeywordSearchTool(chunks_file="data/chunks.json"))
-tools.register(SemanticSearchTool(
+semantic_search = SemanticSearchTool(
     chunks_file="data/chunks.json",
     index_dir="data/index",
     embedding_model="Qwen/Qwen3-Embedding-0.6B"
+)
+tools.register(semantic_search)
+tools.register(ReadChunkTool(
+    chunks_file="data/chunks.json",
+    llm_client=client,
+    embedding_model=semantic_search.embedding_model if 'semantic_search' in locals() else None
 ))
-tools.register(ReadChunkTool(chunks_file="data/chunks.json"))
 
 # Create agent
 agent = BaseAgent(

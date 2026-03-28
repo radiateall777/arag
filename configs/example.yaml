@@ -4,9 +4,9 @@
 
 llm:
   # Model settings (can override env vars)
-  # model: "gpt-4o-mini"
-  # api_key: "your-api-key"
-  # base_url: "https://api.openai.com/v1"
+  model: "gpt-4o-mini-ca"
+  api_key: "sk-U0RcpknLXEhg4qpmCj8cUhbXbRqa3mucsW1eqN1N0556C8WA"
+  base_url: "https://chatanywhere.tech/api/v1"
   temperature: 0.0
   max_tokens: 16384
   reasoning_effort: "medium"  # For reasoning models (o1, etc.)
@@ -25,9 +25,9 @@ agent:
   verbose: false
 
 data:
-  chunks_file: "data/chunks.json"
-  questions_file: "data/questions.json"
-  index_dir: "data/index"
+  chunks_file: "data/novel/chunks.json"
+  questions_file: "data/novel/questions.json"
+  index_dir: "data/novel/index"
 
 output:
   results_dir: "results/"
