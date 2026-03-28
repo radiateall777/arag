@@ -54,7 +54,6 @@ Pipfile.lock
 poetry.lock
 
 # Data and outputs (DO NOT COMMIT)
-data/
 data_*/
 results/
 outputs/
