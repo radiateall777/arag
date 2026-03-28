@@ -60,7 +60,7 @@ class BaseAgent:
         except Exception as e:
             if self.verbose:
                 print(f"Error getting forced answer: {e}")
-            final_answer = f"Error: {reason} and failed to generate final answer."
+            final_answer = f"Error: {reason} and failed to generate final answer: {e}"
         
         return final_answer, total_cost
     
@@ -74,6 +74,7 @@ class BaseAgent:
         trajectory = []
         total_cost = 0.0
         loop_count = 0
+        llm_error: Optional[Exception] = None
         tool_schemas = self.tools.get_all_schemas()
         
         if self.verbose:
@@ -108,6 +109,7 @@ class BaseAgent:
             try:
                 response = self.llm.chat(messages=messages, tools=tool_schemas)
             except Exception as e:
+                llm_error = e
                 if self.verbose:
                     print(f"LLM error: {e}")
                 break
@@ -171,6 +173,17 @@ class BaseAgent:
                     **tool_log  # includes retrieved_tokens, chunks_found, etc.
                 }
                 trajectory.append(traj_entry)
+        
+        # LLM failed mid-run — do not misreport as "max loops exceeded"
+        if llm_error is not None:
+            return {
+                "answer": f"Error: LLM request failed: {llm_error}",
+                "trajectory": trajectory,
+                "total_cost": total_cost,
+                "loops": loop_count,
+                "llm_error": str(llm_error),
+                **context.get_summary(),
+            }
         
         # Max loops reached - force final answer
         if self.verbose:

@@ -111,9 +111,6 @@ class BatchRunner:
         
         return tools
         
-
-        
-        return tools
     
     def _load_questions(self) -> List[Dict[str, Any]]:
         """Load questions from file."""
@@ -278,7 +275,7 @@ def main():
         output_dir=args.output,
         limit=args.limit,
         num_workers=args.workers,
-        verbose=args.verbose
+        verbose=True
     )
     
     runner.run()

@@ -6,7 +6,7 @@ llm:
   # Model settings (can override env vars)
   model: "gpt-4o-mini-ca"
   api_key: "sk-U0RcpknLXEhg4qpmCj8cUhbXbRqa3mucsW1eqN1N0556C8WA"
-  base_url: "https://chatanywhere.tech/api/v1"
+  base_url: "https://api.chatanywhere.tech/v1"
   temperature: 0.0
   max_tokens: 16384
   reasoning_effort: "medium"  # For reasoning models (o1, etc.)
