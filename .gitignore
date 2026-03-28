@@ -58,7 +58,6 @@ data_*/
 results/
 outputs/
 logs/
-*.pkl
 *.npy
 *.npz
 *.h5
