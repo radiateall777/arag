@@ -1,13 +1,18 @@
 """Base agent implementation for ARAG."""
 
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 import tiktoken
 
 from arag.core.context import AgentContext
+from arag.core.coverage import CoverageScorer
+from arag.core.decomposer import SubqueryDecomposer
 from arag.core.llm import LLMClient
 from arag.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class BaseAgent:
@@ -66,11 +71,6 @@ class BaseAgent:
     
     def run(self, query: str) -> Dict[str, Any]:
         context = AgentContext()
-        messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": query},
-        ]
-        
         trajectory = []
         total_cost = 0.0
         loop_count = 0
@@ -80,6 +80,35 @@ class BaseAgent:
             print(f"\n{'='*60}")
             print(f"Question: {query}")
             print(f"{'='*60}\n")
+        
+        # ── Step 0: Anchored sub-query decomposition (one-shot) ──────
+        decomposer = SubqueryDecomposer(self.llm)
+        subqueries, decompose_cost = decomposer.decompose(query)
+        total_cost += decompose_cost
+        context.set_original_subqueries(subqueries)
+        
+        if self.verbose:
+            print(f"Anchored sub-queries ({len(subqueries)}):")
+            for i, sq in enumerate(subqueries, 1):
+                print(f"  {i}. {sq}")
+            print(f"Decomposition cost: ${decompose_cost:.6f}\n")
+        
+        # Build the initial user message with anchored sub-queries
+        subquery_block = "\n".join(f"  {i}. {sq}" for i, sq in enumerate(subqueries, 1))
+        augmented_query = (
+            f"{query}\n\n"
+            f"## Anchored Sub-queries\n"
+            f"The following sub-queries capture the key information needs. "
+            f"Use them to guide your search strategy:\n{subquery_block}"
+        )
+        
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": augmented_query},
+        ]
+        
+        scorer = CoverageScorer(coverage_threshold=0.5)
+        coverage_history = []
         
         for loop_idx in range(self.max_loops):
             loop_count = loop_idx + 1
@@ -105,12 +134,76 @@ class BaseAgent:
             if self.verbose:
                 print(f"Loop {loop_count}/{self.max_loops} (Tokens: {current_tokens}/{self.max_token_budget})")
             
+            # Evaluate coverage state for targeted refinement
+            coverage = scorer.score(context)
+            coverage_history.append(coverage.ratio)
+            
+            # ── Evidence-based Stopping Strategy ───────────────────────────
+            # 1. Full Coverage Reached
+            if coverage.is_fully_covered and loop_count > 1:
+                if self.verbose:
+                    print(f"\n[Stopping Condition Met] All anchored sub-queries covered! Forcing final answer.")
+                final_answer, total_cost = self._force_final_answer(
+                    messages, context, total_cost, "All anchored sub-queries fully covered"
+                )
+                return {
+                    "answer": final_answer,
+                    "trajectory": trajectory,
+                    "total_cost": total_cost,
+                    "loops": loop_count,
+                    "stop_reason": "evidence_complete",
+                    **context.get_summary()
+                }
+            
+            # 2. Diminishing Returns (Stagnant over last 2 loops)
+            stagnation_window = 3  # len >= 3 gives last 2 loop intervals
+            if len(coverage_history) >= stagnation_window:
+                recent_gain = coverage_history[-1] - coverage_history[-stagnation_window]
+                if recent_gain < 0.01:
+                    if self.verbose:
+                        print(f"\n[Stopping Condition Met] Coverage stagnated over last 2 rounds (Gain: {recent_gain:.3f}). Forcing final answer.")
+                    final_answer, total_cost = self._force_final_answer(
+                        messages, context, total_cost, "Coverage stagnated"
+                    )
+                    return {
+                        "answer": final_answer,
+                        "trajectory": trajectory,
+                        "total_cost": total_cost,
+                        "loops": loop_count,
+                        "stop_reason": "evidence_stagnation",
+                        **context.get_summary()
+                    }
+            
+            temp_guidance_added = False
+            
+            if loop_count > 1 and not coverage.is_fully_covered:
+                uncovered_text = "\n".join(f"- {sq.subquery_text}" for sq in coverage.uncovered_subqueries)
+                status_text = f"## Coverage Status Update\n" \
+                              f"Based on the accumulated evidence, you still need to find information for the following missing gaps:\n" \
+                              f"{uncovered_text}\n\n" \
+                              f"Focus your next tool calls EXCLUSIVELY on finding these missing pieces. Do not search for information you have already found."
+                
+                guidance_msg = {"role": "user", "content": status_text}
+                messages.append(guidance_msg)
+                temp_guidance_added = True
+                
+                if self.verbose:
+                    print(f"\n[Coverage Status] {len(coverage.uncovered_subqueries)} sub-queries remaining:")
+                    for sq in coverage.uncovered_subqueries:
+                        print(f"  - {sq.subquery_text}")
+                    print()
+            
             try:
                 response = self.llm.chat(messages=messages, tools=tool_schemas)
             except Exception as e:
+                if temp_guidance_added:
+                    messages.pop()
                 if self.verbose:
                     print(f"LLM error: {e}")
                 break
+                
+            if temp_guidance_added:
+                messages.pop()
             
             total_cost += response["cost"]
             message = response["message"]

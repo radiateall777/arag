@@ -20,6 +20,7 @@ from typing import List, Dict, Any
 
 from tqdm import tqdm
 from arag import LLMClient, BaseAgent, ToolRegistry, Config
+from arag.core.evidence import EvidenceBuilder
 from arag.tools.keyword_search import KeywordSearchTool
 from arag.tools.semantic_search import SemanticSearchTool
 from arag.tools.read_chunk import ReadChunkTool
@@ -70,22 +71,36 @@ class BatchRunner:
         
         tools = ToolRegistry()
         tools.register(KeywordSearchTool(chunks_file=chunks_file))
-        tools.register(ReadChunkTool(chunks_file=chunks_file))
         
-        # Add semantic search if index exists
+        # Add semantic search if index exists; share embedding model
+        # with EvidenceBuilder to avoid loading the model twice.
+        evidence_builder = None
         index_file = Path(index_dir) / "sentence_index.pkl"
         if index_file.exists():
             embedding_config = self.config.get('embedding', {})
             print(f"Loading embedding model: {embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
-            tools.register(SemanticSearchTool(
+            semantic_tool = SemanticSearchTool(
                 chunks_file=chunks_file,
                 index_dir=index_dir,
                 model_name=embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
                 device=embedding_config.get('device')
-            ))
+            )
+            tools.register(semantic_tool)
             print("Embedding model loaded successfully!")
+            
+            # Create EvidenceBuilder sharing the same embedding model
+            evidence_builder = EvidenceBuilder(
+                embedding_model=semantic_tool.embedding_model
+            )
+            print("Evidence builder initialized (sharing embedding model).")
         else:
             print(f"Warning: Index not found at {index_file}, semantic search disabled")
+        
+        # ReadChunkTool with evidence extraction wired in
+        tools.register(ReadChunkTool(
+            chunks_file=chunks_file,
+            evidence_builder=evidence_builder,
+        ))
         
         return tools
     

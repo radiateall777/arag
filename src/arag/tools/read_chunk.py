@@ -1,12 +1,16 @@
 """Read chunk tool - retrieve full document content."""
 
 import json
+import logging
 from typing import Any, Dict, List, Tuple, TYPE_CHECKING
 
 from arag.tools.base import BaseTool
 
 if TYPE_CHECKING:
     from arag.core.context import AgentContext
+    from arag.core.evidence import EvidenceBuilder
+
+logger = logging.getLogger(__name__)
 
 try:
     import tiktoken
@@ -18,10 +22,11 @@ except ImportError:
 class ReadChunkTool(BaseTool):
     """Read full content of document chunks."""
     
-    def __init__(self, chunks_file: str):
+    def __init__(self, chunks_file: str, evidence_builder: 'EvidenceBuilder' = None):
         self.chunks_file = chunks_file
         self.chunks = self._load_chunks()
         self.chunks_dict = {c['id']: c['text'] for c in self.chunks}
+        self.evidence_builder = evidence_builder
         
         if not HAS_TIKTOKEN:
             raise ImportError("tiktoken required. Install: pip install tiktoken")
@@ -100,6 +105,7 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         new_chunks_read = []
         already_read = []
         total_tokens = 0
+        total_evidence_deposited = 0
         
         for cid in chunk_ids:
             # Check if already read
@@ -127,6 +133,28 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
                 # Mark as read
                 context.mark_chunk_as_read(cid)
                 new_chunks_read.append(cid)
+                
+                # ── Evidence extraction ──────────────────────────────
+                # After reading a new chunk, extract sentence-level
+                # evidence and deposit into the evidence_bank.
+                if self.evidence_builder is not None:
+                    try:
+                        new_evidence = self.evidence_builder.extract_and_deposit(
+                            chunk_id=cid,
+                            chunk_text=content,
+                            context=context,
+                        )
+                        total_evidence_deposited += len(new_evidence)
+                        if new_evidence:
+                            logger.debug(
+                                "Chunk %s: deposited %d evidence entries",
+                                cid, len(new_evidence),
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            "Evidence extraction failed for chunk %s: %s",
+                            cid, e,
+                        )
             else:
                 result_parts.append(f"\n[Chunk {cid}] - Not found")
         
@@ -139,14 +167,16 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
             metadata={
                 "chunk_ids_requested": chunk_ids,
                 "new_chunks_read": new_chunks_read,
-                "already_read": already_read
+                "already_read": already_read,
+                "evidence_deposited": total_evidence_deposited,
             }
         )
         
         tool_log = {
             "retrieved_tokens": total_tokens,
             "new_chunks_count": len(new_chunks_read),
-            "already_read_count": len(already_read)
+            "already_read_count": len(already_read),
+            "evidence_deposited": total_evidence_deposited,
         }
         
         return tool_result, tool_log

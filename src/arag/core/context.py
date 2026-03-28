@@ -1,7 +1,12 @@
 """Agent execution context for ARAG."""
 
-from typing import Any, Dict, List, Set
+from __future__ import annotations
+
+from typing import Any, Dict, List, Set, TYPE_CHECKING
 from dataclasses import dataclass, field
+
+if TYPE_CHECKING:
+    from arag.core.evidence import EvidenceEntry
 
 
 @dataclass
@@ -23,6 +28,14 @@ class AgentContext:
         # State management
         self.read_chunk_ids: Set[str] = set()
         self.search_history: List[Dict[str, Any]] = []
+        
+        # Anchored sub-queries: fixed reference frame for the retrieval process.
+        # Set once at the start via decompose, never modified afterwards.
+        self.original_subqueries: List[str] = []
+        
+        # Evidence bank: sentence-level evidence deposited after each chunk_read.
+        # Each entry is an EvidenceEntry linking a sentence to a sub-query.
+        self.evidence_bank: List[EvidenceEntry] = []
     
     def add_retrieval_log(
         self,
@@ -60,16 +73,56 @@ class AgentContext:
         """Check if chunk was read (returns None, content not stored)."""
         return None if not self.is_chunk_read(chunk_id) else ""
     
+    def set_original_subqueries(self, subqueries: List[str]):
+        """Set the anchored sub-queries (called once at the start)."""
+        self.original_subqueries = list(subqueries)
+    
+    def get_original_subqueries(self) -> List[str]:
+        """Get the anchored sub-queries."""
+        return self.original_subqueries
+    
+    # ── Evidence bank operations ─────────────────────────────────────
+    
+    def add_evidence(self, entry: EvidenceEntry):
+        """Deposit a single evidence entry into the bank."""
+        self.evidence_bank.append(entry)
+    
+    def get_evidence_for_subquery(self, subquery_idx: int) -> List[EvidenceEntry]:
+        """Return all evidence entries that support a given sub-query."""
+        return [
+            e for e in self.evidence_bank if e.subquery_idx == subquery_idx
+        ]
+    
+    def get_evidence_for_chunk(self, chunk_id: str) -> List[EvidenceEntry]:
+        """Return all evidence entries sourced from a given chunk."""
+        return [
+            e for e in self.evidence_bank if e.chunk_id == str(chunk_id)
+        ]
+    
+    def get_evidence_summary(self) -> Dict[str, Any]:
+        """Summarise the evidence bank grouped by sub-query."""
+        by_sq: Dict[int, List[Dict[str, Any]]] = {}
+        for entry in self.evidence_bank:
+            by_sq.setdefault(entry.subquery_idx, []).append(entry.to_dict())
+        return {
+            "total_evidence_count": len(self.evidence_bank),
+            "by_subquery": by_sq,
+        }
+    
     def reset(self):
         """Reset context for new query."""
         self.retrieval_logs = []
         self.read_chunk_ids = set()
         self.search_history = []
         self.total_retrieved_tokens = 0
+        self.original_subqueries = []
+        self.evidence_bank = []
     
     def get_summary(self) -> Dict[str, Any]:
         """Get context summary."""
         return {
+            "original_subqueries": self.original_subqueries,
+            "evidence_bank": self.get_evidence_summary(),
             "total_retrieved_tokens": self.total_retrieved_tokens,
             "retrieval_logs": [
                 {
