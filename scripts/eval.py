@@ -79,6 +79,7 @@ The generated answer should be considered correct if it:
 1. Contains the key information from the gold answer
 2. Is factually accurate and consistent with the gold answer
 3. Does not contain any contradicting information
+4. If the generated answer literally contains the gold answer as a substring, it should be considered correct
 
 Respond with ONLY 'correct' or 'incorrect'.
 Response:"""

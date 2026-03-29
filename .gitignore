@@ -57,6 +57,7 @@ poetry.lock
 data_*/
 data/
 results/
+results*/
 outputs/
 logs/
 *.npy

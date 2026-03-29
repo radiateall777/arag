@@ -27,24 +27,29 @@ logger = logging.getLogger(__name__)
 # ── Prompt template ──────────────────────────────────────────────────────
 
 DECOMPOSE_PROMPT = """\
-You are a question analysis assistant.  Given a user question, decompose it
-into 2–5 **independent sub-queries** that together cover all the information
-needed to fully answer the original question.
+You are a question decomposition assistant.
+
+Given a user question, break it into 2–5 minimal, non-overlapping sub-queries
+that together provide all the information needed to answer the original question.
 
 Rules:
-1. Each sub-query must be a self-contained, searchable question or information need.
-2. Sub-queries should be non-overlapping — avoid redundancy.
-3. Preserve entity names, dates, and technical terms verbatim from the original question.
-4. For simple factoid questions, 2 sub-queries are usually sufficient.
-5. For complex / multi-hop questions, use 3–5 sub-queries.
-6. Output ONLY a JSON array of strings — no extra text.
+1. Each sub-query must be a clear, self-contained question or retrieval need.
+2. Sub-queries must be logically ordered and non-redundant.
+3. Preserve entity names, dates, quoted text, and technical terms exactly as written in the original question.
+4. Use as few sub-queries as possible while still covering the full reasoning path.
+5. For simple factoid questions, prefer 2 sub-queries. For multi-hop questions, use 3–5.
+6. Do not include meta-questions, explanations, or reasoning steps that are not directly answerable.
+7. If a later sub-query depends on an earlier one, make that dependency explicit (for example: "the country identified in step 1") rather than using vague pronouns like "that country".
+8. Do not split a single atomic fact into multiple sub-queries.
+9. Write each sub-query in the same language as the original question unless the original question mixes languages.
+10. Output ONLY a JSON array of strings.
 
 Example
 -------
 Original question: "What was the GDP of the country where the 2024 Olympics were held?"
 
 Output:
-["Which country hosted the 2024 Olympics?", "What was the GDP of that country?"]
+["Which country hosted the 2024 Olympics?", "What was the GDP of the country identified in step 1?"]
 
 Now decompose the following question:
 

@@ -16,7 +16,7 @@ embedding:
   # We use Qwen3-Embedding-0.6B in our paper
   model: "Qwen/Qwen3-Embedding-0.6B"
   # model: "/path/to/local/Qwen3-Embedding-0.6B"
-  device: "cuda:0"  # or "cpu"
+  device: "cuda:4"  # or "cpu"
   batch_size: 16
 
 agent:

@@ -90,6 +90,63 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
             }
         }
     
+    _STOPWORDS = frozenset({
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "by",
+        "is", "was", "are", "were", "be", "been", "being", "has", "had",
+        "do", "does", "did", "will", "would", "could", "should", "may",
+        "might", "shall", "can", "and", "or", "but", "not", "no", "nor",
+        "so", "if", "then", "than", "that", "this", "these", "those",
+        "it", "its", "with", "from", "as", "into", "about", "between",
+        "what", "which", "who", "whom", "whose", "when", "where", "how",
+        "there", "here", "s",
+    })
+
+    @classmethod
+    def _expand_keywords(cls, keywords: List[str], max_words: int = 3) -> List[str]:
+        """Expand overly long keywords into matchable sub-phrases.
+
+        Keywords with ≤ max_words are kept as-is.  Longer keywords are broken
+        into overlapping sub-phrases (longest first) so the search engine can
+        still find the core entity even when the LLM sends phrases like
+        "Till dom ensamma performer" (4 words) or "performer of Till dom
+        ensamma" (5 words).
+        """
+        expanded: List[str] = []
+        seen: set = set()
+
+        for kw in keywords:
+            kw = kw.strip()
+            if not kw:
+                continue
+            words = kw.split()
+
+            if len(words) <= max_words:
+                kw_l = kw.lower()
+                if kw_l not in seen:
+                    expanded.append(kw)
+                    seen.add(kw_l)
+                continue
+
+            for size in range(max_words, 1, -1):
+                for start in range(len(words) - size + 1):
+                    sub = " ".join(words[start:start + size])
+                    sub_l = sub.lower()
+                    stopword_ratio = sum(
+                        1 for w in sub_l.split() if w in cls._STOPWORDS
+                    ) / size
+                    if stopword_ratio >= 0.5:
+                        continue
+                    if sub_l not in seen and len(sub) >= 3:
+                        expanded.append(sub)
+                        seen.add(sub_l)
+
+            for w in words:
+                if len(w) >= 3 and w.lower() not in cls._STOPWORDS and w.lower() not in seen:
+                    expanded.append(w)
+                    seen.add(w.lower())
+
+        return expanded
+
     @staticmethod
     def _rank_sentences(sentences: List[str], matched_keywords: List[str], limit: int = 5) -> List[str]:
         """Rank matched sentences by number of distinct keywords they contain (descending)."""
@@ -104,7 +161,9 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
 
     def execute(self, context: 'AgentContext', keywords: List[str], top_k: int = 5) -> Tuple[str, Dict[str, Any]]:
         top_k = min(top_k, 20)
-        
+
+        effective_keywords = self._expand_keywords(keywords)
+
         scored_chunks = []
         for chunk in self.chunks:
             text = chunk['text']
@@ -114,7 +173,7 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
             matches = []
             total_score = 0
             
-            for keyword in keywords:
+            for keyword in effective_keywords:
                 keyword_lower = keyword.lower()
                 count = text_lower.count(keyword_lower)
                 if count > 0:

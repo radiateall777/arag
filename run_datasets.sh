@@ -1,19 +1,20 @@
 #!/bin/bash
 
 # Configuration
-DATASETS=("2wikimultihop")
+DATASETS=("musique")
 WORKERS=10
 LIMIT=50 # Set this to e.g. "--limit 10" if you only want to test a few examples
 
 # Inference model configuration
-export ARAG_API_KEY="sk-U0RcpknLXEhg4qpmCj8cUhbXbRqa3mucsW1eqN1N0556C8WA"
+export ARAG_API_KEY="sk-h4Zgnyn4JTUi7NwWrSCLGJyHvDHThoskHx6PHNa0ef8aWQSK"
 export ARAG_BASE_URL="https://api.chatanywhere.tech/v1"
-export ARAG_MODEL="gpt-4o-mini"
+# export ARAG_MODEL="gpt-5-mini"
 
 # Evaluation model configuration (leave empty to use the same as inference model)
 export EVAL_BASE_URL="https://api.chatanywhere.tech/v1"
-export EVAL_API_KEY="sk-ycpjPjHEgo5PswWLFPMQ91TEZ8FezfdbZGhUnQHmwgQlIr6O"
-export EVAL_MODEL="gpt-4o-mini"
+# export EVAL_API_KEY="sk-ycpjPjHEgo5PswWLFPMQ91TEZ8FezfdbZGhUnQHmwgQlIr6O"
+export EVAL_API_KEY="sk-h4Zgnyn4JTUi7NwWrSCLGJyHvDHThoskHx6PHNa0ef8aWQSK"
+export EVAL_MODEL="gpt-5-mini"
 
 # Build eval args
 EVAL_ARGS=""
