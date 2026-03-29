@@ -242,3 +242,86 @@ Output exactly one JSON object and nothing else:
   "reason": "brief explanation comparing the usefulness of the two chunks"
 }}
 """
+
+
+def prompt_read_chunk_bridge_extraction(query: str, combined_weak_text: str) -> str:
+    return f"""
+You are a strict EXTRACTIVE bridge miner. Weak Chunks scored below the strong threshold; they must NOT be summarized or synthesized.
+
+Goal (only):
+Pull discrete, copy-pasteable clues that could improve the NEXT retrieval hop toward answering the Query.
+
+Hard bans:
+- No paraphrasing, no rewriting, no fluent prose, no narrative summary, no bullet essays.
+- Do NOT answer the Query. Do NOT infer facts not explicitly supported by substring-level evidence in the Weak Chunks.
+- If a clue is vague, generic background, or you are unsure it helps retrieval, OMIT it. Empty arrays are correct.
+
+What to extract (each array item = one separate string):
+1) bridge_entities — exact proper names, titles, locations, dates, IDs, or other concrete referents copied as exact phrases or short exact sentences from the chunks (whitespace trim only).
+2) missing_relations — short phrases copied from the text that name a relation/attribute the Query may still need (e.g. "married to", "founded by"), still grounded in verbatim wording.
+3) answer_bearing_facts — only very short spans that could directly state or nail down an answer later; must be verbatim from the Weak Chunks.
+4) followup_queries — concrete search strings for the next hop; every word must be justified by entities/facts already present in your other three lists or verbatim in chunks. If you cannot justify, leave followup_queries empty.
+
+Quality bar:
+- Prefer omission over hallucination.
+- No item may be a "summary of the weak section"; only discrete extracted spans or minimal contiguous quotes.
+- Keep each string short (typically one sentence or phrase, not a paragraph).
+
+Output format:
+Return a single JSON object ONLY (extra prose before/after is discouraged but will be parsed if possible):
+
+{{
+  "bridge_entities": [],
+  "missing_relations": [],
+  "answer_bearing_facts": [],
+  "followup_queries": []
+}}
+
+If Weak Chunks contain no clear bridge material, return all four arrays empty.
+
+Query:
+{query}
+
+Weak Chunks:
+{combined_weak_text}
+"""
+
+
+def prompt_read_chunk_strong_anchor(query: str, strong_text: str) -> str:
+    return f"""
+You are a strict EXTRACTIVE anchor editor for Strong Chunks only. Weak / bridge material is NOT shown and must NOT appear in your output.
+
+Goal:
+Preserve Strong Chunks as the backbone anchor evidence for the Query: keep exact sentences or exact phrases from the source text, with light deletion only.
+
+Hard bans:
+- No paraphrasing. No rewriting into smooth summary prose. No new sentences. No transitions ("However", "In conclusion", etc.).
+- Do NOT answer the Query. Do NOT add facts from outside the Strong Chunks.
+- Weak evidence must never override or replace strong evidence (you have no weak input—do not invent bridge content).
+
+Allowed operations:
+- Copy verbatim sentences or contiguous phrases from Strong Chunks.
+- Drop sentences/phrases that are clearly irrelevant noise for the Query (filler, unrelated topic).
+- Join retained spans with newlines; order should follow source order when practical.
+
+Must preserve:
+- Spans that identify the target entity or entities the Query is about.
+- Spans that state or constrain the relation/attribute the Query asks for.
+- Any verbatim material that could directly support a correct answer.
+
+Output format:
+Return a single JSON object ONLY:
+
+{{
+  "strong_evidence": "<verbatim extracted text only, or empty string if nothing to keep>",
+  "notes": "<optional one short factual line listing what was removed as irrelevant; empty string if none>"
+}}
+
+If everything in Strong Chunks is plausibly relevant, you may keep all text verbatim in strong_evidence (still no rewriting).
+
+Query:
+{query}
+
+Strong Chunks:
+{strong_text}
+"""

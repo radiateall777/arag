@@ -1,4 +1,4 @@
-"""Read chunk tool - retrieve and summarize document content (hybrid score rank + strong/weak merge)."""
+"""Read chunk tool: hybrid relevance rank → strong/weak split → anchor + bridge extraction (no weak summarization)."""
 
 import json
 import logging
@@ -10,7 +10,10 @@ from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 import numpy as np
 
 from arag.tools.base import BaseTool
-from arag.tools.prompts import prompt_decide_alpha_dat_style
+from arag.tools.prompts import (
+    prompt_read_chunk_bridge_extraction,
+    prompt_read_chunk_strong_anchor,
+)
 from arag.tools.semantic_search import SemanticSearchTool
 
 # 无 semantic 索引时，read_chunk 独占嵌入调用，与并发 worker 串行化
@@ -29,37 +32,47 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_BRIDGE_KEYS = (
+    "bridge_entities",
+    "missing_relations",
+    "answer_bearing_facts",
+    "followup_queries",
+)
+_BRIDGE_MAX_ITEMS_PER_FIELD = 12
+_BRIDGE_MAX_ITEM_CHARS = 400
 
-def compute_alpha_from_scores(bm25_score: int, semantic_score: int) -> float:
-    """
-    DAT 风格分数 → α：用相对贡献比例，并向 0.5 收缩，避免一边 5 分另一边非 5 时把 α 钉死在 0/1。
-    """
-    try:
-        b = float(max(0, min(5, int(round(float(bm25_score))))))
-        s = float(max(0, min(5, int(round(float(semantic_score))))))
-    except (TypeError, ValueError):
-        return 0.5
-    if b <= 0.0 and s <= 0.0:
-        return 0.5
-    ratio = s / (b + s)
-    # 收缩：ratio∈[0,1] 映射到以 0.5 为中心的较窄区间，保留方向但不过度压死某一通道
-    shrink = 0.5
-    alpha = 0.5 + (1.0 - shrink) * (ratio - 0.5)
-    return float(round(max(0.22, min(0.78, alpha)), 3))
+
+def _empty_bridge_info() -> Dict[str, List[str]]:
+    return {k: [] for k in _BRIDGE_KEYS}
 
 
 def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
-    """从模型回复中取出第一个 JSON object。"""
+    """
+    Parse first JSON object from LLM output: tolerate pure JSON, fences, or leading/trailing chatter.
+    """
     if not text:
         return None
     s = text.strip()
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
     if "```" in s:
         parts = re.split(r"```(?:json)?\s*", s, flags=re.IGNORECASE)
         for p in parts:
             p = p.strip()
-            if p.startswith("{"):
-                s = p
-                break
+            if not p.startswith("{"):
+                continue
+            try:
+                obj = json.loads(p)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                inner = _extract_first_json_object(p)
+                if inner is not None:
+                    return inner
     start = s.find("{")
     if start < 0:
         return None
@@ -71,22 +84,75 @@ def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
             depth -= 1
             if depth == 0:
                 try:
-                    return json.loads(s[start : i + 1])
+                    obj = json.loads(s[start : i + 1])
+                    return obj if isinstance(obj, dict) else None
                 except json.JSONDecodeError:
                     return None
     return None
 
 
-def _clamp_effectiveness_score(val: Any, field: str) -> Optional[int]:
-    try:
-        v = int(round(float(val)))
-    except (TypeError, ValueError):
-        logger.warning("[read_chunk] invalid %s in alpha JSON: %r", field, val)
-        return None
-    if v < 0 or v > 5:
-        logger.warning("[read_chunk] %s out of 0..5, clamping: %s", field, v)
-        return max(0, min(5, v))
-    return v
+def _log_list_preview(label: str, items: List[str], max_items: int = 8) -> None:
+    """Info-level log of string lists (truncated count for large lists)."""
+    if not items:
+        logger.info("[read_chunk] %s: (empty)", label)
+        return
+    show = items[:max_items]
+    logger.info("[read_chunk] %s (%d total): %s", label, len(items), show)
+    if len(items) > max_items:
+        logger.info("[read_chunk] %s: ... %d more omitted in log", label, len(items) - max_items)
+
+
+def _sanitize_bridge_lists(bridge: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """Cap list length and item size to discourage abstractive run-on strings."""
+    out = _empty_bridge_info()
+    for k in _BRIDGE_KEYS:
+        items = bridge.get(k) or []
+        for item in items[:_BRIDGE_MAX_ITEMS_PER_FIELD]:
+            t = str(item).strip()
+            if not t:
+                continue
+            if len(t) > _BRIDGE_MAX_ITEM_CHARS:
+                t = t[: _BRIDGE_MAX_ITEM_CHARS - 1] + "…"
+            out[k].append(t)
+    return out
+
+
+def _coerce_str_list(val: Any) -> List[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        t = val.strip()
+        return [t] if t else []
+    if isinstance(val, list):
+        out: List[str] = []
+        for x in val:
+            if x is None:
+                continue
+            t = str(x).strip()
+            if t:
+                out.append(t)
+        return out
+    t = str(val).strip()
+    return [t] if t else []
+
+
+def _normalize_bridge_dict(obj: Any) -> Dict[str, List[str]]:
+    out = _empty_bridge_info()
+    if not isinstance(obj, dict):
+        return out
+    for k in _BRIDGE_KEYS:
+        out[k] = _coerce_str_list(obj.get(k))
+    return out
+
+
+def _normalize_anchor_dict(obj: Any) -> Tuple[str, str]:
+    if not isinstance(obj, dict):
+        return "", ""
+    se = obj.get("strong_evidence")
+    notes = obj.get("notes")
+    strong_evidence = (se if isinstance(se, str) else str(se or "")).strip()
+    notes_s = (notes if isinstance(notes, str) else str(notes or "")).strip()
+    return strong_evidence, notes_s
 
 
 def _tokenize_alnum(text: str) -> List[str]:
@@ -149,8 +215,40 @@ def _bm25_raw_scores(
     return scores
 
 
+def _default_strong_concat(strong_chunks: List[Dict[str, str]]) -> str:
+    return "\n\n".join(
+        f"[Chunk {c['id']}]\n{c['text']}" for c in strong_chunks
+    )
+
+
+def _format_final_text_for_agent(
+    strong_evidence: str,
+    bridge_info: Dict[str, List[str]],
+) -> str:
+    lines: List[str] = []
+    lines.append("--- Strong Evidence ---")
+    lines.append(strong_evidence.strip() if strong_evidence.strip() else "(none)")
+    lines.append("")
+    sections = [
+        ("Bridge Entities", "bridge_entities"),
+        ("Missing Relations", "missing_relations"),
+        ("Answer-Bearing Facts", "answer_bearing_facts"),
+        ("Suggested Follow-up Queries", "followup_queries"),
+    ]
+    for title, key in sections:
+        lines.append(f"--- {title} ---")
+        items = bridge_info.get(key) or []
+        if not items:
+            lines.append("(none)")
+        else:
+            for x in items:
+                lines.append(f"- {x}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 class ReadChunkTool(BaseTool):
-    """Read and summarize multiple chunks: hybrid relevance → strong/weak (τ = s₁ − kσ) → merge."""
+    """Hybrid rank → strong/weak split → extractive bridge from weak → extractive anchor from strong → structured text."""
 
     def __init__(
         self,
@@ -164,7 +262,6 @@ class ReadChunkTool(BaseTool):
         self.chunks_file = chunks_file
         self.llm_client = llm_client
         self.embedding_model = embedding_model
-        # 与 SemanticSearch 共用同一模型实例；若传入工具则用语料库句向量索引算语义分，避免对全文重复 encode
         self._semantic_search = semantic_search_tool
         self.strong_weak_k = float(strong_weak_k)
         self.hybrid_alpha_constructor = float(max(0.0, min(1.0, hybrid_alpha)))
@@ -178,8 +275,11 @@ class ReadChunkTool(BaseTool):
         self._embed_batch_size = max(
             1, int(os.getenv("READ_CHUNK_EMBED_BATCH", "32"))
         )
-        self._alpha_judge_max_chars = max(
-            500, int(os.getenv("READ_CHUNK_ALPHA_JUDGE_MAX_CHARS", "8000"))
+        self._bridge_max_input_chars = max(
+            2000, int(os.getenv("READ_CHUNK_BRIDGE_MAX_INPUT_CHARS", "28000"))
+        )
+        self._strong_anchor_max_input_chars = max(
+            2000, int(os.getenv("READ_CHUNK_STRONG_ANCHOR_MAX_INPUT_CHARS", "28000"))
         )
         self._last_alpha_meta: Dict[str, Any] = {}
 
@@ -220,19 +320,13 @@ class ReadChunkTool(BaseTool):
             "type": "function",
             "function": {
                 "name": "read_chunk",
-                "description": """Read the complete content of document chunks by their IDs.
+                "description": """Read the full text of document chunks by their IDs.
 
-This tool returns the full text of the specified chunks, allowing you to examine the complete context and details that are not visible in search snippets.
+Returns structured evidence: **Strong Evidence** (anchor chunks, extractive) and **Bridge** fields (entities, missing relations, answer-bearing facts, suggested follow-up queries) from weaker chunks—without rewriting strong text or abstractively summarizing weak chunks.
 
-IMPORTANT: Search results (keyword_search and semantic_search) only show abbreviated snippets marked with "..." - they are NOT sufficient for answering questions. You MUST use read_chunk to get the full content before formulating your answer.
+Search snippets are incomplete; use this tool before answering when chunk content matters.
 
-STRATEGY:
-- Always read promising chunks identified by your searches
-- Make sure to read the most relevant chunks to gather complete information
-- If information seems incomplete or truncated, read adjacent chunks (± 1)
-- Reading full text is essential for accurate answers
-
-Note: Previously read chunks will be marked as already seen to avoid redundant information.""",
+Strategy: read promising chunks from search; use bridge entities and follow-up queries to refine additional retrieval.""",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -240,9 +334,7 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
                             "type": "string",
                             "description": (
                                 "The original user query or current research question. "
-                                "Used for BM25 + embedding: hybrid scores use full-corpus BM25/semantic scales; "
-                                "dynamic α comes from DAT scores on the BM25-top1 vs semantic-top1 within this call's chunk_ids "
-                                "(unless READ_CHUNK_HYBRID_ALPHA is set)."
+                                "Used to score chunks (full-corpus BM25 + embedding similarity) and to guide anchor/bridge extraction."
                             ),
                         },
                         "chunk_ids": {
@@ -264,10 +356,6 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
     def _chunk_semantic_scores_from_index(
         self, query: str, chunk_ids: List[str]
     ) -> np.ndarray:
-        """
-        使用 semantic_search 已建好的句向量矩阵：只 encode(query)，不对 chunk 全文再编码。
-        每个 chunk 的分数取该 chunk 下所有句子的相似度最大值（与 semantic_search 聚合方式一致）。
-        """
         st = self._semantic_search
         if st is None:
             raise RuntimeError("semantic_search_tool required for index-based scoring")
@@ -293,7 +381,6 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
     def _corpus_semantic_raw_by_encoding(
         self, query: str, doc_texts: List[str]
     ) -> np.ndarray:
-        """无索引时对文档全文批量 encode（仅 query + 各 doc 各一次）。"""
         if not doc_texts:
             return np.zeros(0, dtype=float)
         with self._embed_lock:
@@ -321,83 +408,34 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
             return self._chunk_semantic_scores_from_index(query, corpus_ids)
         return self._corpus_semantic_raw_by_encoding(query, corpus_texts)
 
-    def _llm_generate_hybrid_alpha(
-        self,
-        query: str,
-        kw_id: str,
-        kw_text: str,
-        sem_id: str,
-        sem_text: str,
-    ) -> Tuple[Optional[float], Dict[str, Any]]:
-        """
-        DAT 风格：模型对 BM25 top-1 / 语义 top-1 各打 0–5 分（JSON），再按规则算 α。
-        """
-        lim = self._alpha_judge_max_chars
-        extra: Dict[str, Any] = {}
-
-        def _clip(t: str) -> str:
-            t = t or ""
-            if len(t) <= lim:
-                return t
-            return t[: lim - 1] + "…\n\n[truncated]"
-
-        bm25_block = f"Chunk ID: {kw_id}\n{_clip(kw_text)}"
-        sem_block = f"Chunk ID: {sem_id}\n{_clip(sem_text)}"
-        user = prompt_decide_alpha_dat_style(query, bm25_block, sem_block)
-
-        messages = [{"role": "user", "content": user}]
-        try:
-            response_text, _ = self.llm_client.generate(
-                messages=messages, temperature=0.0
-            )
-            obj = _extract_first_json_object(response_text or "")
-            if not isinstance(obj, dict):
-                logger.warning("[read_chunk] alpha DAT: no JSON object in response")
-                return None, extra
-
-            bs = _clamp_effectiveness_score(obj.get("bm25_score"), "bm25_score")
-            ss = _clamp_effectiveness_score(obj.get("semantic_score"), "semantic_score")
-            if bs is None or ss is None:
-                return None, extra
-
-            extra["bm25_effectiveness_score"] = bs
-            extra["semantic_effectiveness_score"] = ss
-            extra["alpha_dat_reason"] = str(obj.get("reason", ""))[:2000]
-
-            alpha = compute_alpha_from_scores(bs, ss)
-            alpha = float(max(0.0, min(1.0, alpha)))
-            return alpha, extra
-        except Exception as e:
-            logger.warning("[read_chunk] LLM hybrid alpha (DAT) failed: %s", e)
-            return None, extra
-
     def _resolve_hybrid_alpha(
         self,
-        query: str,
         chunks_data: List[Dict[str, str]],
         corpus_ids: List[str],
-        corpus_texts: List[str],
         raw_bm25_full: np.ndarray,
         raw_sem_full: np.ndarray,
     ) -> Tuple[float, Dict[str, Any]]:
-        """
-        在当前 read_chunk 候选集内：BM25 最高分 chunk 与语义最高分 chunk 作为 DAT 对；
-        全库原始分由调用方事先算好并传入。设置 READ_CHUNK_HYBRID_ALPHA 时返回固定值。
-        """
+        if self._fixed_hybrid_alpha is not None:
+            alpha = self._fixed_hybrid_alpha
+            mode = "fixed_env"
+        else:
+            alpha = self.hybrid_alpha_constructor
+            mode = "query_relevance_fixed_alpha"
+
         meta: Dict[str, Any] = {
-            "hybrid_alpha_mode": "fixed_env",
+            "hybrid_alpha_mode": mode,
             "keyword_top1_id": None,
             "semantic_top1_id": None,
         }
-        if self._fixed_hybrid_alpha is not None:
-            return self._fixed_hybrid_alpha, meta
 
-        if not corpus_ids or raw_bm25_full.size != len(corpus_ids):
-            return self.hybrid_alpha_constructor, meta
-        if raw_sem_full.shape[0] != len(corpus_ids):
-            return self.hybrid_alpha_constructor, meta
+        if (
+            not corpus_ids
+            or raw_bm25_full.size != len(corpus_ids)
+            or raw_sem_full.shape[0] != len(corpus_ids)
+        ):
+            meta["hybrid_alpha_mode"] = f"{mode}_no_corpus_scores"
+            return alpha, meta
 
-        meta["hybrid_alpha_mode"] = "llm_dat_scores_candidate_top1_pair"
         id_to_idx = {str(corpus_ids[i]): i for i in range(len(corpus_ids))}
         cand_idxs: List[int] = []
         for c in chunks_data:
@@ -405,15 +443,8 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
             if cid in id_to_idx:
                 cand_idxs.append(id_to_idx[cid])
         if not cand_idxs:
-            meta["hybrid_alpha_mode"] = "no_candidate_in_corpus_map"
-            return self.hybrid_alpha_constructor, meta
-
-        if len(cand_idxs) == 1:
-            only_i = cand_idxs[0]
-            meta["hybrid_alpha_mode"] = "single_candidate_balanced"
-            meta["keyword_top1_id"] = corpus_ids[only_i]
-            meta["semantic_top1_id"] = corpus_ids[only_i]
-            return 0.5, meta
+            meta["hybrid_alpha_mode"] = f"{mode}_no_candidate_in_corpus_map"
+            return alpha, meta
 
         bm25_cand = raw_bm25_full[np.array(cand_idxs, dtype=int)]
         sem_cand = raw_sem_full[np.array(cand_idxs, dtype=int)]
@@ -421,37 +452,14 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         sem_local = int(np.argmax(sem_cand))
         kw_i = cand_idxs[kw_local]
         sem_i = cand_idxs[sem_local]
-
         meta["keyword_top1_id"] = corpus_ids[kw_i]
         meta["semantic_top1_id"] = corpus_ids[sem_i]
 
-        if kw_i == sem_i:
-            meta["hybrid_alpha_mode"] = "same_candidate_top1_balanced"
-            return 0.5, meta
-
-        kw_text = corpus_texts[kw_i]
-        sem_text = corpus_texts[sem_i]
-        generated, dat_extra = self._llm_generate_hybrid_alpha(
-            query, corpus_ids[kw_i], kw_text, corpus_ids[sem_i], sem_text
-        )
-        meta.update(dat_extra)
-        if generated is None:
-            logger.warning(
-                "[read_chunk] LLM alpha (DAT) unusable, fallback hybrid_alpha=%s",
-                self.hybrid_alpha_constructor,
-            )
-            meta["hybrid_alpha_mode"] = "llm_dat_fallback_constructor"
-            return self.hybrid_alpha_constructor, meta
-
-        return generated, meta
+        return alpha, meta
 
     def _step2_hybrid_scores(
         self, query: str, chunks_data: List[Dict[str, str]]
     ) -> List[Tuple[Dict[str, str], float]]:
-        """
-        全库上算 BM25 与语义原始分，用全库 min/max 将各候选映射到 [0,1] 后再线性混合（避免仅在候选集内重算 BM25 / min-max）。
-        α 由当前候选集内的 BM25-top1 与语义-top1 的 DAT 分数决定。
-        """
         if not chunks_data:
             return []
 
@@ -470,10 +478,8 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
             raw_sem_full = np.zeros(len(corpus_ids), dtype=float)
 
         alpha, meta = self._resolve_hybrid_alpha(
-            query,
             chunks_data,
             corpus_ids,
-            corpus_texts,
             raw_bm25_full,
             raw_sem_full,
         )
@@ -517,10 +523,6 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
     def _step3_split_strong_weak(
         self, scored_chunks: List[Tuple[Dict[str, str], float]]
     ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], float]:
-        """
-        τ = s₁ − k·σ，s₁ 为当前候选最高 hybrid 分，σ 为候选 hybrid 分的标准差，k = strong_weak_k。
-        strong: s_i ≥ τ；weak: s_i < τ。
-        """
         if not scored_chunks:
             return [], [], 0.0
 
@@ -554,70 +556,117 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         )
         return strong, weak, tau
 
-    def _step4_merge_weak(self, query: str, weak_chunks: List[Dict[str, str]]) -> str:
-        """Step 4: Symmetric merge of all weak chunks into a single weak_evidence."""
+    def _truncate_for_prompt(self, text: str, max_chars: int) -> str:
+        if len(text) <= max_chars:
+            return text
+        return text[: max_chars - 1] + "…\n\n[truncated for prompt length]"
+
+    def _step4_extract_bridge_evidence(
+        self, query: str, weak_chunks: List[Dict[str, str]]
+    ) -> Dict[str, List[str]]:
         if not weak_chunks:
-            return ""
+            return _empty_bridge_info()
 
         combined_weak_text = "\n\n".join(
             [f"--- Chunk {c['id']} ---\n{c['text']}" for c in weak_chunks]
         )
-
-        prompt = f"""You are an expert researcher. I have a query and a set of lower-relevance document chunks ('weak chunks', below a relevance threshold).
-Please synthesize these weak chunks into a single, concise 'weak_evidence' summary that captures any information that MIGHT be useful for the query, removing redundancies.
-
-Query: "{query}"
-
-Weak Chunks:
-{combined_weak_text}
-
-Provide ONLY the synthesized weak_evidence summary."""
-
-        messages = [{"role": "user", "content": prompt}]
+        combined_weak_text = self._truncate_for_prompt(
+            combined_weak_text, self._bridge_max_input_chars
+        )
+        user = prompt_read_chunk_bridge_extraction(query, combined_weak_text)
+        messages = [{"role": "user", "content": user}]
         try:
-            response_text, _ = self.llm_client.generate(messages=messages, temperature=0.0)
-            return response_text.strip()
+            response_text, _ = self.llm_client.generate(
+                messages=messages, temperature=0.0
+            )
         except Exception as e:
-            logger.error("Error in step 4 merge_weak: %s", e)
-            return "Failed to synthesize weak evidence."
+            logger.error("[read_chunk] step4 bridge extraction LLM failed: %s", e)
+            return _empty_bridge_info()
 
-    def _step5_merge_strong_with_weak(
+        obj = _extract_first_json_object(response_text or "")
+        bridge = _sanitize_bridge_lists(_normalize_bridge_dict(obj))
+        logger.info(
+            "[read_chunk] bridge_extraction: n_entities=%d n_relations=%d n_facts=%d n_queries=%d",
+            len(bridge["bridge_entities"]),
+            len(bridge["missing_relations"]),
+            len(bridge["answer_bearing_facts"]),
+            len(bridge["followup_queries"]),
+        )
+        _log_list_preview("bridge_entities", bridge["bridge_entities"])
+        _log_list_preview("missing_relations", bridge["missing_relations"])
+        _log_list_preview("answer_bearing_facts", bridge["answer_bearing_facts"])
+        _log_list_preview("followup_queries", bridge["followup_queries"])
+        logger.debug(
+            "[read_chunk] bridge_extraction detail: entities=%s relations=%s facts=%s queries=%s",
+            bridge["bridge_entities"],
+            bridge["missing_relations"],
+            bridge["answer_bearing_facts"],
+            bridge["followup_queries"],
+        )
+        return bridge
+
+    def _step5_prepare_anchor_and_bridge_output(
         self,
         query: str,
         strong_chunks: List[Dict[str, str]],
-        weak_evidence: str,
-    ) -> str:
-        """Step 5: Asymmetric merge of strong chunks anchored with weak_evidence."""
+        bridge_info: Dict[str, List[str]],
+        *,
+        skip_anchor_llm: bool = False,
+    ) -> Tuple[str, str, str, str]:
+        """
+        Returns (final_text_for_agent, strong_evidence, anchor_notes, strong_anchor_source).
+        strong_anchor_source: llm_extract | verbatim_few_chunks | verbatim_fallback_empty | verbatim_fallback_error
+        """
         if not strong_chunks:
-            return weak_evidence
+            strong_evidence = ""
+            notes = ""
+            final_text = _format_final_text_for_agent(strong_evidence, bridge_info)
+            return final_text, strong_evidence, notes, "no_strong_chunks"
+
+        if skip_anchor_llm:
+            strong_evidence = _default_strong_concat(strong_chunks)
+            notes = "verbatim_concat_few_chunks"
+            logger.info(
+                "[read_chunk] strong_anchor: source=verbatim_few_chunks (skip LLM, n_chunks<=2)"
+            )
+            final_text = _format_final_text_for_agent(strong_evidence, bridge_info)
+            return final_text, strong_evidence.strip(), notes, "verbatim_few_chunks"
 
         strong_text = "\n\n".join(
             [f"--- Strong Chunk {c['id']} ---\n{c['text']}" for c in strong_chunks]
         )
-
-        prompt = f"""You are an expert at synthesizing context for a research query.
-You are given a core set of highly relevant 'strong chunks', and a synthesized 'weak_evidence' summary that contains peripheral but potentially useful context.
-
-Your task is to integrate the weak_evidence into the strong chunks to produce a final, comprehensive, and well-structured evidence text that best answers the query.
-Preserve specific details, entities, and citations from the strong chunks. Interpolate the weak_evidence where it adds context, bridges gaps, or provides alternative perspectives.
-
-Query: "{query}"
-
-Strong Chunks:
-{strong_text}
-
-Weak Evidence:
-{weak_evidence}
-
-Provide the final synthesized evidence text. Make it factual and directly useful for answering the query."""
-
-        messages = [{"role": "user", "content": prompt}]
+        strong_text_prompt = self._truncate_for_prompt(
+            strong_text, self._strong_anchor_max_input_chars
+        )
+        user = prompt_read_chunk_strong_anchor(query, strong_text_prompt)
+        messages = [{"role": "user", "content": user}]
+        strong_evidence = ""
+        notes = ""
+        source = "llm_extract"
         try:
-            response_text, _ = self.llm_client.generate(messages=messages, temperature=0.0)
-            return response_text.strip()
+            response_text, _ = self.llm_client.generate(
+                messages=messages, temperature=0.0
+            )
+            obj = _extract_first_json_object(response_text or "")
+            strong_evidence, notes = _normalize_anchor_dict(obj)
         except Exception as e:
-            logger.error("Error in step 5 merge_strong: %s", e)
-            return strong_text
+            logger.error("[read_chunk] step5 strong anchor LLM failed: %s", e)
+            source = "verbatim_fallback_error"
+
+        if not strong_evidence.strip():
+            strong_evidence = _default_strong_concat(strong_chunks)
+            notes = (notes + " " if notes else "") + "(fallback: verbatim chunk concat)"
+            if source == "llm_extract":
+                source = "verbatim_fallback_empty"
+            logger.info(
+                "[read_chunk] strong_anchor: source=%s (verbatim concat fallback)",
+                source,
+            )
+        else:
+            logger.info("[read_chunk] strong_anchor: source=%s", source)
+
+        final_text = _format_final_text_for_agent(strong_evidence, bridge_info)
+        return final_text, strong_evidence.strip(), notes.strip(), source
 
     def execute(
         self,
@@ -626,17 +675,8 @@ Provide the final synthesized evidence text. Make it factual and directly useful
         chunk_ids: List[str] = None,
         chunk_id: str = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """
-        Read chunks and summarize via hybrid-score rank + strong/weak merge pipeline.
-
-        Args:
-            context: Agent execution context
-            query: The research query
-            chunk_ids: List of chunk IDs to read
-            chunk_id: Single chunk ID (for backward compatibility)
-        """
         if not query:
-            return "Error: Missing 'query' argument required for read_chunk summarization.", {
+            return "Error: Missing 'query' argument required for read_chunk.", {
                 "error": "missing_query"
             }
 
@@ -667,6 +707,11 @@ Provide the final synthesized evidence text. Make it factual and directly useful
 
         self._last_alpha_meta = {}
 
+        bridge_info = _empty_bridge_info()
+        strong_evidence_out = ""
+        anchor_notes_out = ""
+        strong_anchor_source = ""
+
         if len(chunks_data) == 1:
             chunk = chunks_data[0]
             final_evidence = f"[Chunk {chunk['id']}]\n{chunk['text']}"
@@ -689,19 +734,37 @@ Provide the final synthesized evidence text. Make it factual and directly useful
                 "already_read_count": len(already_read),
             }
 
+        strong_chunks: List[Dict[str, str]] = list(chunks_data)
+        weak_chunks: List[Dict[str, str]] = []
+        threshold = 0.0
+
         try:
             scored_chunks = self._step2_hybrid_scores(query, chunks_data)
             strong_chunks, weak_chunks, threshold = self._step3_split_strong_weak(
                 scored_chunks
             )
-            weak_evidence = self._step4_merge_weak(query, weak_chunks)
-            final_evidence = self._step5_merge_strong_with_weak(
-                query, strong_chunks, weak_evidence
+            logger.info(
+                "[read_chunk] split: strong_ids=%s weak_ids=%s tau=%.4f",
+                [c["id"] for c in strong_chunks],
+                [c["id"] for c in weak_chunks],
+                threshold,
             )
-
+            bridge_info = self._step4_extract_bridge_evidence(query, weak_chunks)
+            skip_anchor_llm = len(chunks_data) <= 2
+            (
+                tool_body,
+                strong_evidence_out,
+                anchor_notes_out,
+                strong_anchor_source,
+            ) = self._step5_prepare_anchor_and_bridge_output(
+                query,
+                strong_chunks,
+                bridge_info,
+                skip_anchor_llm=skip_anchor_llm,
+            )
             tool_result = (
-                f"--- Synthesized Evidence from Chunks: {', '.join([c['id'] for c in chunks_data])} ---\n\n"
-                f"{final_evidence}"
+                f"--- Read chunks: {', '.join([c['id'] for c in chunks_data])} ---\n\n"
+                f"{tool_body}"
             )
             total_tokens = len(self.tokenizer.encode(tool_result))
 
@@ -709,11 +772,22 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             logger.exception(
                 "[read_chunk] pipeline failed: %s — falling back to raw concatenation", e
             )
-            tool_result = "\n".join([f"[Chunk {c['id']}]\n{c['text']}" for c in chunks_data])
-            total_tokens = len(self.tokenizer.encode(tool_result))
+            bridge_info = _empty_bridge_info()
             strong_chunks = chunks_data
             weak_chunks = []
             threshold = 0.0
+            strong_evidence_out = _default_strong_concat(chunks_data)
+            strong_anchor_source = "verbatim_pipeline_error"
+            logger.info(
+                "[read_chunk] strong_anchor: source=%s (pipeline exception)",
+                strong_anchor_source,
+            )
+            tool_result = _format_final_text_for_agent(strong_evidence_out, bridge_info)
+            tool_result = (
+                f"--- Read chunks: {', '.join([c['id'] for c in chunks_data])} ---\n\n"
+                f"{tool_result}"
+            )
+            total_tokens = len(self.tokenizer.encode(tool_result))
 
         alpha_meta = dict(self._last_alpha_meta)
         eff_alpha = alpha_meta.get(
@@ -721,7 +795,7 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             self.hybrid_alpha_constructor,
         )
 
-        meta_base = {
+        meta_base: Dict[str, Any] = {
             "query": query,
             "chunk_ids_requested": chunk_ids,
             "strong_weak_threshold": threshold,
@@ -733,22 +807,20 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             "weak_count": len(weak_chunks),
             "new_chunks_read": new_chunks_read,
             "already_read": already_read,
+            "bridge_entities": bridge_info.get("bridge_entities", []),
+            "missing_relations": bridge_info.get("missing_relations", []),
+            "answer_bearing_facts": bridge_info.get("answer_bearing_facts", []),
+            "followup_queries": bridge_info.get("followup_queries", []),
+            "anchor_notes": anchor_notes_out,
+            "strong_anchor_source": strong_anchor_source,
         }
-        for _k in (
-            "bm25_effectiveness_score",
-            "semantic_effectiveness_score",
-            "alpha_dat_reason",
-        ):
-            if _k in alpha_meta:
-                meta_base[_k] = alpha_meta[_k]
-
         context.add_retrieval_log(
             tool_name="read_chunk",
             tokens=total_tokens,
             metadata=meta_base,
         )
 
-        tool_log = {
+        tool_log: Dict[str, Any] = {
             "retrieved_tokens": total_tokens,
             "new_chunks_count": len(new_chunks_read),
             "already_read_count": len(already_read),
@@ -757,11 +829,15 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             "hybrid_alpha_mode": alpha_meta.get("hybrid_alpha_mode"),
             "keyword_top1_id": alpha_meta.get("keyword_top1_id"),
             "semantic_top1_id": alpha_meta.get("semantic_top1_id"),
-            "bm25_effectiveness_score": alpha_meta.get("bm25_effectiveness_score"),
-            "semantic_effectiveness_score": alpha_meta.get("semantic_effectiveness_score"),
-            "alpha_dat_reason": alpha_meta.get("alpha_dat_reason"),
             "strong_chunks": [c["id"] for c in strong_chunks],
             "weak_chunks": [c["id"] for c in weak_chunks],
+            "bridge_entities": bridge_info.get("bridge_entities", []),
+            "missing_relations": bridge_info.get("missing_relations", []),
+            "answer_bearing_facts": bridge_info.get("answer_bearing_facts", []),
+            "followup_queries": bridge_info.get("followup_queries", []),
+            "strong_evidence": strong_evidence_out,
+            "anchor_notes": anchor_notes_out,
+            "strong_anchor_source": strong_anchor_source,
         }
 
         return tool_result, tool_log
