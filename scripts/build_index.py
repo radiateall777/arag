@@ -20,6 +20,8 @@ from typing import List, Dict, Any
 
 from tqdm import tqdm
 
+from arag.tools.embedding_loader import load_sentence_transformer
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,11 +53,10 @@ def build_index(
     output_dir: str,
     model_name: str,
     device: str = None,
-    batch_size: int = 32
+    batch_size: int = 32,
+    local_files_only: bool = False,
 ):
     """Build sentence-level embedding index."""
-    from sentence_transformers import SentenceTransformer
-    
     # Load chunks
     logger.info("Loading chunks from: %s", chunks_file)
     chunks = load_chunks(chunks_file)
@@ -78,8 +79,12 @@ def build_index(
     logger.info("Total sentences: %s", len(sentences))
     
     # Load model
+    if local_files_only:
+        logger.info("仅使用本地 HF 缓存加载模型（不访问 Hub）")
     logger.info("Loading model: %s", model_name)
-    model = SentenceTransformer(model_name, device=device)
+    model = load_sentence_transformer(
+        model_name, device=device, local_files_only=local_files_only
+    )
     logger.info("Model loaded. Embedding dimension: %s", model.get_sentence_embedding_dimension())
     
     # Encode sentences
@@ -87,7 +92,7 @@ def build_index(
     embeddings = model.encode(
         sentences,
         batch_size=batch_size,
-        show_progress_bar=True,
+        show_progress_bar=False,
         normalize_embeddings=True
     )
     
@@ -122,6 +127,11 @@ def main():
                        help="Embedding model name or path")
     parser.add_argument("--device", "-d", default=None, help="Device (cuda:0, cpu, etc.)")
     parser.add_argument("--batch-size", "-b", type=int, default=32, help="Batch size")
+    parser.add_argument(
+        "--local-files-only",
+        action="store_true",
+        help="仅使用本地 Hugging Face 缓存，不访问 Hub（模型须已下载）",
+    )
     
     args = parser.parse_args()
     
@@ -136,7 +146,8 @@ def main():
         output_dir=args.output,
         model_name=args.model,
         device=args.device,
-        batch_size=args.batch_size
+        batch_size=args.batch_size,
+        local_files_only=args.local_files_only,
     )
 
 

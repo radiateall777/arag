@@ -4,9 +4,10 @@ import os
 import pickle
 import threading
 import numpy as np
-from typing import Dict, List, Any, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from arag.tools.base import BaseTool
+from arag.tools.search_topk_config import resolve_top_k, search_top_k_limits
 
 if TYPE_CHECKING:
     from arag.core.context import AgentContext
@@ -18,10 +19,12 @@ except ImportError:
     HAS_TIKTOKEN = False
 
 try:
-    from sentence_transformers import SentenceTransformer
+    import sentence_transformers  # noqa: F401
+    from arag.tools.embedding_loader import load_sentence_transformer
     HAS_SENTENCE_TRANSFORMERS = True
 except ImportError:
     HAS_SENTENCE_TRANSFORMERS = False
+    load_sentence_transformer = None  # type: ignore
 
 
 class SemanticSearchTool(BaseTool):
@@ -34,9 +37,10 @@ class SemanticSearchTool(BaseTool):
         chunks_file: str,
         index_dir: str = "index",
         model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
-        device: str = None
+        device: str = None,
+        local_files_only: bool = False,
     ):
-        if not HAS_SENTENCE_TRANSFORMERS:
+        if not HAS_SENTENCE_TRANSFORMERS or load_sentence_transformer is None:
             raise ImportError("sentence-transformers required. Install: pip install sentence-transformers")
         
         if not HAS_TIKTOKEN:
@@ -46,8 +50,12 @@ class SemanticSearchTool(BaseTool):
         self.index_dir = index_dir
         self.model_name = model_name
         self.device = device
-        
-        self.embedding_model = SentenceTransformer(model_name, device=device)
+
+        self.embedding_model = load_sentence_transformer(
+            model_name,
+            device=device,
+            local_files_only=local_files_only,
+        )
         self._load_index()
         self.tokenizer = tiktoken.encoding_for_model("gpt-4o")
     
@@ -70,6 +78,7 @@ class SemanticSearchTool(BaseTool):
         self.chunks = index_data['chunks']
     
     def get_schema(self) -> Dict[str, Any]:
+        top_k_default, top_k_max = search_top_k_limits()
         return {
             "type": "function",
             "function": {
@@ -91,8 +100,12 @@ RETURNS: Abbreviated snippets with matched sentences. Use read_chunk to get full
                         },
                         "top_k": {
                             "type": "integer",
-                            "description": "Number of most relevant results to return (default: 5, max: 20)",
-                            "default": 5
+                            "description": (
+                                f"Number of most relevant results to return "
+                                f"(default from env ARAG_SEARCH_TOP_K_DEFAULT: {top_k_default}, "
+                                f"max ARAG_SEARCH_TOP_K_MAX: {top_k_max})"
+                            ),
+                            "default": top_k_default,
                         }
                     },
                     "required": ["query"]
@@ -100,11 +113,15 @@ RETURNS: Abbreviated snippets with matched sentences. Use read_chunk to get full
             }
         }
     
-    def execute(self, context: 'AgentContext', query: str, top_k: int = 5) -> Tuple[str, Dict[str, Any]]:
-        top_k = min(top_k, 20)
+    def execute(
+        self, context: "AgentContext", query: str, top_k: Optional[int] = None
+    ) -> Tuple[str, Dict[str, Any]]:
+        top_k = resolve_top_k(top_k)
         
         with self._embedding_lock:
-            query_embedding = self.embedding_model.encode([query], normalize_embeddings=True)[0]
+            query_embedding = self.embedding_model.encode(
+                [query], normalize_embeddings=True, show_progress_bar=False
+            )[0]
         
         similarities = np.dot(self.embeddings, query_embedding)
         top_indices = np.argsort(similarities)[::-1][:top_k * 3]

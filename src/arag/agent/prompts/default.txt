@@ -6,7 +6,7 @@ Your goal is to answer questions accurately by finding and analyzing relevant in
 
 - **keyword_search**: Find chunks by exact keyword matching
 - **semantic_search**: Find chunks by semantic similarity
-- **read_chunk**: Read the full content of a specific chunk
+- **read_chunk**: Load chunk(s) by ID. One ID → full chunk text. Several IDs → a single synthesized evidence block (merged output only, not raw chunks plus merge in duplicate).
 
 ## Strategy
 

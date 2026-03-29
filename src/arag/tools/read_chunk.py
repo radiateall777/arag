@@ -1,12 +1,15 @@
-"""Read chunk tool - retrieve and summarize document content using MMR."""
+"""Read chunk tool - retrieve and summarize document content (hybrid score rank + strong/weak merge)."""
 
 import json
 import logging
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+
 import numpy as np
-from typing import Any, Dict, List, Tuple, TYPE_CHECKING
-from concurrent.futures import ThreadPoolExecutor
 
 from arag.tools.base import BaseTool
+from arag.tools.prompts import prompt_decide_alpha_dat_style
 
 if TYPE_CHECKING:
     from arag.core.context import AgentContext
@@ -22,47 +25,182 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def compute_alpha_from_scores(bm25_score: int, semantic_score: int) -> float:
+    """DAT 风格：由 BM25 / 语义两篇 chunk 的有效性整数分（0–5）映射到 α。"""
+    if bm25_score == 0 and semantic_score == 0:
+        alpha = 0.5
+    elif semantic_score == 5 and bm25_score != 5:
+        alpha = 1.0
+    elif bm25_score == 5 and semantic_score != 5:
+        alpha = 0.0
+    else:
+        denom = bm25_score + semantic_score
+        alpha = semantic_score / denom if denom > 0 else 0.5
+
+    return float(round(alpha, 1))
+
+
+def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """从模型回复中取出第一个 JSON object。"""
+    if not text:
+        return None
+    s = text.strip()
+    if "```" in s:
+        parts = re.split(r"```(?:json)?\s*", s, flags=re.IGNORECASE)
+        for p in parts:
+            p = p.strip()
+            if p.startswith("{"):
+                s = p
+                break
+    start = s.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    for i in range(start, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(s[start : i + 1])
+                except json.JSONDecodeError:
+                    return None
+    return None
+
+
+def _clamp_effectiveness_score(val: Any, field: str) -> Optional[int]:
+    try:
+        v = int(round(float(val)))
+    except (TypeError, ValueError):
+        logger.warning("[read_chunk] invalid %s in alpha JSON: %r", field, val)
+        return None
+    if v < 0 or v > 5:
+        logger.warning("[read_chunk] %s out of 0..5, clamping: %s", field, v)
+        return max(0, min(5, v))
+    return v
+
+
+def _tokenize_alnum(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def _min_max_norm_01(values: np.ndarray) -> np.ndarray:
+    """Normalize array to [0, 1] across candidates; degenerate → 0.5."""
+    v = np.asarray(values, dtype=float)
+    if v.size == 0:
+        return v
+    lo, hi = float(v.min()), float(v.max())
+    if hi <= lo:
+        return np.full_like(v, 0.5)
+    return (v - lo) / (hi - lo)
+
+
+def _bm25_raw_scores(
+    query: str,
+    doc_texts: List[str],
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> np.ndarray:
+    """Okapi BM25 score per document; same tokenization for query and docs."""
+    corpus = [_tokenize_alnum(t) for t in doc_texts]
+    q_terms = _tokenize_alnum(query)
+    n_docs = len(corpus)
+    scores = np.zeros(n_docs, dtype=float)
+    if not q_terms or n_docs == 0:
+        return scores
+
+    doc_freq: Dict[str, int] = {}
+    for doc in corpus:
+        for t in set(doc):
+            doc_freq[t] = doc_freq.get(t, 0) + 1
+
+    dl = np.array([len(d) for d in corpus], dtype=float)
+    avgdl = float(np.mean(dl)) if n_docs else 0.0
+    if avgdl <= 0:
+        return scores
+
+    idf: Dict[str, float] = {}
+    for t in set(q_terms):
+        df = doc_freq.get(t, 0)
+        idf[t] = float(np.log((n_docs - df + 0.5) / (df + 0.5) + 1.0))
+
+    for i, doc in enumerate(corpus):
+        if not doc:
+            continue
+        tf: Dict[str, int] = {}
+        for w in doc:
+            tf[w] = tf.get(w, 0) + 1
+        dl_i = len(doc)
+        s = 0.0
+        for t in q_terms:
+            f = tf.get(t, 0)
+            if f == 0:
+                continue
+            denom = f + k1 * (1.0 - b + b * (dl_i / avgdl))
+            s += idf.get(t, 0.0) * f * (k1 + 1.0) / denom
+        scores[i] = s
+    return scores
+
+
 class ReadChunkTool(BaseTool):
-    """Read and summarize document chunks using a 5-step MMR pipeline."""
-    
+    """Read and summarize multiple chunks: hybrid relevance → strong/weak (τ) → merge."""
+
     def __init__(
-        self, 
-        chunks_file: str, 
-        llm_client: 'LLMClient', 
-        embedding_model: 'SentenceTransformer',
-        n_sigma: float = 0.5
+        self,
+        chunks_file: str,
+        llm_client: "LLMClient",
+        embedding_model: "SentenceTransformer",
+        n_sigma: float = 0.5,
+        hybrid_alpha: float = 0.5,
     ):
         self.chunks_file = chunks_file
         self.llm_client = llm_client
         self.embedding_model = embedding_model
         self.n_sigma = n_sigma
-        
+        self.hybrid_alpha_constructor = float(max(0.0, min(1.0, hybrid_alpha)))
+        env_alpha = os.getenv("READ_CHUNK_HYBRID_ALPHA")
+        if env_alpha is not None and str(env_alpha).strip() != "":
+            self._fixed_hybrid_alpha: Optional[float] = float(
+                max(0.0, min(1.0, float(env_alpha)))
+            )
+        else:
+            self._fixed_hybrid_alpha = None
+        self._embed_batch_size = max(
+            1, int(os.getenv("READ_CHUNK_EMBED_BATCH", "32"))
+        )
+        self._alpha_judge_max_chars = max(
+            500, int(os.getenv("READ_CHUNK_ALPHA_JUDGE_MAX_CHARS", "8000"))
+        )
+        self._last_alpha_meta: Dict[str, Any] = {}
+
         self.chunks = self._load_chunks()
-        self.chunks_dict = {c['id']: c['text'] for c in self.chunks}
-        
+        self.chunks_dict = {c["id"]: c["text"] for c in self.chunks}
+
         if not HAS_TIKTOKEN:
             raise ImportError("tiktoken required. Install: pip install tiktoken")
         self.tokenizer = tiktoken.encoding_for_model("gpt-4o")
-    
+
     def _load_chunks(self) -> List[Dict[str, Any]]:
-        with open(self.chunks_file, 'r', encoding='utf-8') as f:
+        with open(self.chunks_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-        
+
         if data and isinstance(data[0], dict):
             return data
-        
+
         chunks = []
         for item in data:
             if isinstance(item, str):
-                parts = item.split(':', 1)
+                parts = item.split(":", 1)
                 if len(parts) == 2:
-                    chunks.append({'id': parts[0], 'text': parts[1]})
+                    chunks.append({"id": parts[0], "text": parts[1]})
         return chunks
-    
+
     @property
     def name(self) -> str:
         return "read_chunk"
-    
+
     def get_schema(self) -> Dict[str, Any]:
         return {
             "type": "function",
@@ -86,124 +224,239 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "The original user query or current research question."
+                            "description": (
+                                "The original user query or current research question. "
+                                "Used for BM25 + embedding: dynamic hybrid alpha comes from corpus-wide "
+                                "BM25 top-1 vs semantic top-1 for DAT effectiveness scores → hybrid α (unless READ_CHUNK_HYBRID_ALPHA is set)."
+                            ),
                         },
                         "chunk_ids": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "List of chunk IDs to retrieve (e.g., ['0', '24', '172'])"
-                        }
+                            "description": "List of chunk IDs to retrieve (e.g., ['0', '24', '172'])",
+                        },
                     },
-                    "required": ["query", "chunk_ids"]
-                }
-            }
+                    "required": ["query", "chunk_ids"],
+                },
+            },
         }
-    
-    def _step1_determine_lambda(self, query: str) -> float:
-        """Step 1: Use LLM to determine the trade-off parameter lambda_q."""
-        prompt = f"""Given the following query, determine whether the retrieval should prioritize:
-1. High relevance (λ = 0.9) - The query is very specific and needs exact answers.
-2. Balanced (λ = 0.7) - The query needs a mix of specific relevance and some context.
-3. High diversity / bridging (λ = 0.3) - The query is exploratory or requires synthesizing multi-hop information.
 
-Query: "{query}"
+    def _corpus_ids_and_texts(self) -> Tuple[List[str], List[str]]:
+        ids = [str(c["id"]) for c in self.chunks]
+        texts = [str(c.get("text") or "") for c in self.chunks]
+        return ids, texts
 
-Respond ONLY with the numerical value of λ (e.g. 0.9, 0.7, or 0.3)."""
-        messages = [{"role": "user", "content": prompt}]
+    def _encode_texts_batched(self, texts: List[str]) -> np.ndarray:
+        """Encode many texts; avoids OOM on large corpora."""
+        if not texts:
+            return np.zeros((0, 1), dtype=float)
+        parts: List[np.ndarray] = []
+        bs = self._embed_batch_size
+        for i in range(0, len(texts), bs):
+            batch = texts[i : i + bs]
+            emb = self.embedding_model.encode(
+                batch,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            parts.append(np.asarray(emb, dtype=float))
+        return np.vstack(parts)
+
+    def _corpus_semantic_raw(self, query: str, doc_texts: List[str]) -> np.ndarray:
+        q = self.embedding_model.encode(
+            query, normalize_embeddings=True, show_progress_bar=False
+        )
+        qv = np.asarray(q, dtype=float).ravel()
+        doc_embs = self._encode_texts_batched(doc_texts)
+        if doc_embs.size == 0:
+            return np.zeros(0, dtype=float)
+        return np.dot(doc_embs, qv)
+
+    def _llm_generate_hybrid_alpha(
+        self,
+        query: str,
+        kw_id: str,
+        kw_text: str,
+        sem_id: str,
+        sem_text: str,
+    ) -> Tuple[Optional[float], Dict[str, Any]]:
+        """
+        DAT 风格：模型对 BM25 top-1 / 语义 top-1 各打 0–5 分（JSON），再按规则算 α。
+        """
+        lim = self._alpha_judge_max_chars
+        extra: Dict[str, Any] = {}
+
+        def _clip(t: str) -> str:
+            t = t or ""
+            if len(t) <= lim:
+                return t
+            return t[: lim - 1] + "…\n\n[truncated]"
+
+        bm25_block = f"Chunk ID: {kw_id}\n{_clip(kw_text)}"
+        sem_block = f"Chunk ID: {sem_id}\n{_clip(sem_text)}"
+        user = prompt_decide_alpha_dat_style(query, bm25_block, sem_block)
+
+        messages = [{"role": "user", "content": user}]
         try:
-            response_text, _ = self.llm_client.generate(messages=messages, temperature=0.0)
-            lambda_q = float(response_text.strip())
-            # Ensure it's in a reasonable range
-            return max(0.0, min(1.0, lambda_q))
+            response_text, _ = self.llm_client.generate(
+                messages=messages, temperature=0.0
+            )
+            obj = _extract_first_json_object(response_text or "")
+            if not isinstance(obj, dict):
+                logger.warning("[read_chunk] alpha DAT: no JSON object in response")
+                return None, extra
+
+            bs = _clamp_effectiveness_score(obj.get("bm25_score"), "bm25_score")
+            ss = _clamp_effectiveness_score(obj.get("semantic_score"), "semantic_score")
+            if bs is None or ss is None:
+                return None, extra
+
+            extra["bm25_effectiveness_score"] = bs
+            extra["semantic_effectiveness_score"] = ss
+            extra["alpha_dat_reason"] = str(obj.get("reason", ""))[:2000]
+
+            alpha = compute_alpha_from_scores(bs, ss)
+            alpha = float(max(0.0, min(1.0, alpha)))
+            return alpha, extra
         except Exception as e:
-            logger.warning(f"Failed to determine lambda with LLM: {e}. Defaulting to 0.7")
-            return 0.7
+            logger.warning("[read_chunk] LLM hybrid alpha (DAT) failed: %s", e)
+            return None, extra
 
-    def _cosine_similarity(self, a: np.ndarray, b: np.ndarray) -> float:
-        """Compute cosine similarity between two vectors."""
-        norm_a = np.linalg.norm(a)
-        norm_b = np.linalg.norm(b)
-        if norm_a == 0 or norm_b == 0:
-            return 0.0
-        return float(np.dot(a, b) / (norm_a * norm_b))
+    def _resolve_hybrid_alpha(self, query: str) -> Tuple[float, Dict[str, Any]]:
+        """
+        默认：全语料 BM25 top-1 与语义 top-1；同一 chunk → α=0.5；
+        不同 chunk → DAT 提示词让 LLM 输出 bm25_score / semantic_score（0–5），再按规则算 α。
+        设置 READ_CHUNK_HYBRID_ALPHA 时返回固定值。
+        """
+        meta: Dict[str, Any] = {
+            "hybrid_alpha_mode": "fixed_env",
+            "keyword_top1_id": None,
+            "semantic_top1_id": None,
+        }
+        if self._fixed_hybrid_alpha is not None:
+            return self._fixed_hybrid_alpha, meta
 
-    def _step2_mmr_utility_scores(self, query: str, chunks_data: List[Dict[str, str]], lambda_q: float) -> List[Tuple[Dict[str, str], float]]:
-        """Step 2: Calculate MMR utility scores iteratively."""
+        meta["hybrid_alpha_mode"] = "llm_dat_scores_top1_pair"
+        ids, texts = self._corpus_ids_and_texts()
+        if not ids:
+            return self.hybrid_alpha_constructor, meta
+
+        raw_bm25 = _bm25_raw_scores(query, texts)
+        try:
+            raw_sem = self._corpus_semantic_raw(query, texts)
+        except Exception as e:
+            logger.warning(
+                "[read_chunk] corpus semantic encode failed, alpha fallback: %s", e
+            )
+            return self.hybrid_alpha_constructor, meta
+
+        if raw_sem.shape[0] != len(ids):
+            return self.hybrid_alpha_constructor, meta
+
+        kw_i = int(np.argmax(raw_bm25))
+        sem_i = int(np.argmax(raw_sem))
+        meta["keyword_top1_id"] = ids[kw_i]
+        meta["semantic_top1_id"] = ids[sem_i]
+
+        if kw_i == sem_i:
+            meta["hybrid_alpha_mode"] = "same_top1_balanced"
+            return 0.5, meta
+
+        kw_text = texts[kw_i]
+        sem_text = texts[sem_i]
+        generated, dat_extra = self._llm_generate_hybrid_alpha(
+            query, ids[kw_i], kw_text, ids[sem_i], sem_text
+        )
+        meta.update(dat_extra)
+        if generated is None:
+            logger.warning(
+                "[read_chunk] LLM alpha (DAT) unusable, fallback hybrid_alpha=%s",
+                self.hybrid_alpha_constructor,
+            )
+            meta["hybrid_alpha_mode"] = "llm_dat_fallback_constructor"
+            return self.hybrid_alpha_constructor, meta
+
+        return generated, meta
+
+    def _step2_hybrid_scores(
+        self, query: str, chunks_data: List[Dict[str, str]]
+    ) -> List[Tuple[Dict[str, str], float]]:
+        """
+        HybridScore = alpha * semantic_norm + (1 - alpha) * bm25_norm,
+        each raw score min-max normalized to [0, 1] over current candidates.
+        Returns chunks sorted by HybridScore descending.
+        """
         if not chunks_data:
             return []
 
-        # Encode query and all candidate chunks
-        query_emb = self.embedding_model.encode(query, normalize_embeddings=True)
-        chunk_texts = [c['text'] for c in chunks_data]
-        chunk_embs = self.embedding_model.encode(chunk_texts, normalize_embeddings=True)
+        alpha, meta = self._resolve_hybrid_alpha(query)
+        self._last_alpha_meta = dict(meta)
+        self._last_alpha_meta["hybrid_alpha_effective"] = alpha
 
-        candidates = list(range(len(chunks_data)))
-        selected_indices = []
-        mmr_scores = {}
+        chunk_texts = [c["text"] for c in chunks_data]
+        query_emb = self.embedding_model.encode(
+            query, normalize_embeddings=True, show_progress_bar=False
+        )
+        chunk_embs = self.embedding_model.encode(
+            chunk_texts, normalize_embeddings=True, show_progress_bar=False
+        )
+        raw_sem = np.dot(chunk_embs, np.asarray(query_emb, dtype=float).ravel())
 
-        # First iteration: only relevance matters (S is empty)
-        rel_scores = [self._cosine_similarity(query_emb, emb) for emb in chunk_embs]
-        first_idx = int(np.argmax(rel_scores))
-        selected_indices.append(first_idx)
-        candidates.remove(first_idx)
-        mmr_scores[first_idx] = rel_scores[first_idx] # Max possible score for the first element
+        raw_bm25 = _bm25_raw_scores(query, chunk_texts)
 
-        # Precompute chunk-to-chunk similarities to save time
-        # This is a small square matrix (len(chunks_data) x len(chunks_data))
-        sim_matrix = np.inner(chunk_embs, chunk_embs)
+        sem_01 = _min_max_norm_01(raw_sem)
+        bm25_01 = _min_max_norm_01(raw_bm25)
+        hybrid = alpha * sem_01 + (1.0 - alpha) * bm25_01
 
-        # Subsequent iterations
-        while candidates:
-            best_score = -float('inf')
-            best_idx = -1
-            
-            for i in candidates:
-                rel = rel_scores[i]
-                # max similarity to already selected chunks
-                max_sim = max([sim_matrix[i][j] for j in selected_indices])
-                
-                # MMR formula: u_i = lambda * Rel - (1 - lambda) * Sim
-                score = lambda_q * rel - (1 - lambda_q) * max_sim
-                
-                if score > best_score:
-                    best_score = score
-                    best_idx = i
+        order = list(np.argsort(-hybrid))
+        ranked = [
+            (chunks_data[i]["id"], round(float(hybrid[i]), 4)) for i in order
+        ]
+        logger.debug(
+            "[read_chunk] step2_hybrid: alpha=%.4f kw_top1=%s sem_top1=%s mode=%s order=%s",
+            alpha,
+            meta.get("keyword_top1_id"),
+            meta.get("semantic_top1_id"),
+            meta.get("hybrid_alpha_mode"),
+            ranked,
+        )
+        return [(chunks_data[i], float(hybrid[i])) for i in order]
 
-            selected_indices.append(best_idx)
-            candidates.remove(best_idx)
-            mmr_scores[best_idx] = best_score
-
-        # Return in the original order or MMR ranked order. We'll sort by utility score desc.
-        scored_chunks = [(chunks_data[i], mmr_scores[i]) for i in selected_indices]
-        return scored_chunks
-
-    def _step3_split_strong_weak(self, scored_chunks: List[Tuple[Dict[str, str], float]]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], float]:
-        """Step 3: Dynamic thresholding into strong and weak sets."""
+    def _step3_split_strong_weak(
+        self, scored_chunks: List[Tuple[Dict[str, str], float]]
+    ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], float]:
+        """
+        tau = mean(HybridScore) - n_sigma * std(HybridScore).
+        strong: score >= tau; weak: score < tau.
+        """
         if not scored_chunks:
             return [], [], 0.0
 
-        scores = [score for _, score in scored_chunks]
+        scores = np.array([s for _, s in scored_chunks], dtype=float)
         mu = float(np.mean(scores))
         sigma = float(np.std(scores))
-        
         tau = mu - self.n_sigma * sigma
-        
-        strong = []
-        weak = []
-        
+
+        strong: List[Dict[str, str]] = []
+        weak: List[Dict[str, str]] = []
         for chunk, score in scored_chunks:
             if score >= tau:
                 strong.append(chunk)
             else:
                 weak.append(chunk)
-                
-        # If all end up strong or weak (unlikely with MMR, but possible if scores are identical)
-        if not strong and weak:
-            # Fallback: take top 50% as strong
-            half = max(1, len(scored_chunks) // 2)
-            strong = [c for c, _ in scored_chunks[:half]]
-            weak = [c for c, _ in scored_chunks[half:]]
-            
+
+        logger.debug(
+            "[read_chunk] step3_strong_weak: n_sigma=%.3f mu=%.4f sigma=%.4f tau=%.4f | "
+            "n_strong=%d n_weak=%d strong_ids=%s weak_ids=%s",
+            self.n_sigma,
+            mu,
+            sigma,
+            tau,
+            len(strong),
+            len(weak),
+            [c["id"] for c in strong],
+            [c["id"] for c in weak],
+        )
         return strong, weak, tau
 
     def _step4_merge_weak(self, query: str, weak_chunks: List[Dict[str, str]]) -> str:
@@ -211,9 +464,11 @@ Respond ONLY with the numerical value of λ (e.g. 0.9, 0.7, or 0.3)."""
         if not weak_chunks:
             return ""
 
-        combined_weak_text = "\n\n".join([f"--- Chunk {c['id']} ---\n{c['text']}" for c in weak_chunks])
-        
-        prompt = f"""You are an expert researcher. I have a query and a set of marginally relevant document chunks ('weak chunks').
+        combined_weak_text = "\n\n".join(
+            [f"--- Chunk {c['id']} ---\n{c['text']}" for c in weak_chunks]
+        )
+
+        prompt = f"""You are an expert researcher. I have a query and a set of lower-relevance document chunks ('weak chunks', below a relevance threshold).
 Please synthesize these weak chunks into a single, concise 'weak_evidence' summary that captures any information that MIGHT be useful for the query, removing redundancies.
 
 Query: "{query}"
@@ -228,20 +483,27 @@ Provide ONLY the synthesized weak_evidence summary."""
             response_text, _ = self.llm_client.generate(messages=messages, temperature=0.0)
             return response_text.strip()
         except Exception as e:
-            logger.error(f"Error in step 4 merge_weak: {e}")
+            logger.error("Error in step 4 merge_weak: %s", e)
             return "Failed to synthesize weak evidence."
 
-    def _step5_merge_strong_with_weak(self, query: str, strong_chunks: List[Dict[str, str]], weak_evidence: str) -> str:
+    def _step5_merge_strong_with_weak(
+        self,
+        query: str,
+        strong_chunks: List[Dict[str, str]],
+        weak_evidence: str,
+    ) -> str:
         """Step 5: Asymmetric merge of strong chunks anchored with weak_evidence."""
         if not strong_chunks:
             return weak_evidence
-            
-        strong_text = "\n\n".join([f"--- Strong Chunk {c['id']} ---\n{c['text']}" for c in strong_chunks])
-        
+
+        strong_text = "\n\n".join(
+            [f"--- Strong Chunk {c['id']} ---\n{c['text']}" for c in strong_chunks]
+        )
+
         prompt = f"""You are an expert at synthesizing context for a research query.
 You are given a core set of highly relevant 'strong chunks', and a synthesized 'weak_evidence' summary that contains peripheral but potentially useful context.
 
-Your task is to integrate the weak_evidence into the strong chunks to produce a final, comprehensive, and well-structured evidence text that best answers the query. 
+Your task is to integrate the weak_evidence into the strong chunks to produce a final, comprehensive, and well-structured evidence text that best answers the query.
 Preserve specific details, entities, and citations from the strong chunks. Interpolate the weak_evidence where it adds context, bridges gaps, or provides alternative perspectives.
 
 Query: "{query}"
@@ -259,13 +521,19 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             response_text, _ = self.llm_client.generate(messages=messages, temperature=0.0)
             return response_text.strip()
         except Exception as e:
-            logger.error(f"Error in step 5 merge_strong: {e}")
-            return strong_text # Fallback to just the strong text
+            logger.error("Error in step 5 merge_strong: %s", e)
+            return strong_text
 
-    def execute(self, context: 'AgentContext', query: str = None, chunk_ids: List[str] = None, chunk_id: str = None) -> Tuple[str, Dict[str, Any]]:
+    def execute(
+        self,
+        context: "AgentContext",
+        query: str = None,
+        chunk_ids: List[str] = None,
+        chunk_id: str = None,
+    ) -> Tuple[str, Dict[str, Any]]:
         """
-        Read chunks and summarize via MMR pipeline.
-        
+        Read chunks and summarize via hybrid-score rank + strong/weak merge pipeline.
+
         Args:
             context: Agent execution context
             query: The research query
@@ -273,41 +541,42 @@ Provide the final synthesized evidence text. Make it factual and directly useful
             chunk_id: Single chunk ID (for backward compatibility)
         """
         if not query:
-            return "Error: Missing 'query' argument required for MMR summarization.", {"error": "missing_query"}
-            
-        # Handle both single chunk_id and chunk_ids list
+            return "Error: Missing 'query' argument required for read_chunk summarization.", {
+                "error": "missing_query"
+            }
+
         if chunk_ids is None:
             if chunk_id is not None:
                 chunk_ids = [str(chunk_id)]
             else:
                 return "Error: No chunk IDs provided", {"retrieved_tokens": 0}
-        
+
         chunk_ids = [str(cid) for cid in chunk_ids]
-        
-        # 1. Fetch chunk texts
+
         chunks_data = []
         new_chunks_read = []
         already_read = []
-        
+
         for cid in chunk_ids:
             if context.is_chunk_read(cid):
                 already_read.append(cid)
             else:
                 context.mark_chunk_as_read(cid)
                 new_chunks_read.append(cid)
-                
+
             if cid in self.chunks_dict:
                 chunks_data.append({"id": cid, "text": self.chunks_dict[cid]})
 
         if not chunks_data:
-             return f"No chunks found for IDs: {chunk_ids}", {"retrieved_tokens": 0}
+            return f"No chunks found for IDs: {chunk_ids}", {"retrieved_tokens": 0}
 
-        # If only 1 chunk, skip pipeline to save LLM calls
+        self._last_alpha_meta = {}
+
         if len(chunks_data) == 1:
             chunk = chunks_data[0]
             final_evidence = f"[Chunk {chunk['id']}]\n{chunk['text']}"
             total_tokens = len(self.tokenizer.encode(final_evidence))
-            
+
             context.add_retrieval_log(
                 tool_name="read_chunk",
                 tokens=total_tokens,
@@ -316,69 +585,88 @@ Provide the final synthesized evidence text. Make it factual and directly useful
                     "chunk_ids_requested": chunk_ids,
                     "pipeline_skipped": True,
                     "new_chunks_read": new_chunks_read,
-                    "already_read": already_read
-                }
+                    "already_read": already_read,
+                },
             )
             return final_evidence, {
-                "retrieved_tokens": total_tokens, 
+                "retrieved_tokens": total_tokens,
                 "new_chunks_count": len(new_chunks_read),
-                "already_read_count": len(already_read)
+                "already_read_count": len(already_read),
             }
 
-        # --- 5-Step MMR Pipeline ---
         try:
-            # Step 1: LLM determines lambda
-            lambda_q = self._step1_determine_lambda(query)
-            
-            # Step 2: MMR Utility Scores
-            scored_chunks = self._step2_mmr_utility_scores(query, chunks_data, lambda_q)
-            
-            # Step 3: Split into Strong/Weak
-            strong_chunks, weak_chunks, threshold = self._step3_split_strong_weak(scored_chunks)
-            
-            # Step 4: Symmetric merge of weak chunks
+            scored_chunks = self._step2_hybrid_scores(query, chunks_data)
+            strong_chunks, weak_chunks, threshold = self._step3_split_strong_weak(
+                scored_chunks
+            )
             weak_evidence = self._step4_merge_weak(query, weak_chunks)
-            
-            # Step 5: Asymmetric merge of strong chunks with weak_evidence
-            final_evidence = self._step5_merge_strong_with_weak(query, strong_chunks, weak_evidence)
-            
-            # Format output
-            tool_result = f"--- Synthesized Evidence from Chunks: {', '.join([c['id'] for c in chunks_data])} ---\n\n{final_evidence}"
+            final_evidence = self._step5_merge_strong_with_weak(
+                query, strong_chunks, weak_evidence
+            )
+
+            tool_result = (
+                f"--- Synthesized Evidence from Chunks: {', '.join([c['id'] for c in chunks_data])} ---\n\n"
+                f"{final_evidence}"
+            )
             total_tokens = len(self.tokenizer.encode(tool_result))
-            
+
         except Exception as e:
-            # Fallback if anything in the pipeline fails
-            logger.error(f"MMR pipeline failed: {e}. Falling back to raw concatenation.")
+            logger.exception(
+                "[read_chunk] pipeline failed: %s — falling back to raw concatenation", e
+            )
             tool_result = "\n".join([f"[Chunk {c['id']}]\n{c['text']}" for c in chunks_data])
             total_tokens = len(self.tokenizer.encode(tool_result))
-            lambda_q = -1
             strong_chunks = chunks_data
             weak_chunks = []
             threshold = 0.0
 
-        # Log to context
+        alpha_meta = dict(self._last_alpha_meta)
+        eff_alpha = alpha_meta.get(
+            "hybrid_alpha_effective",
+            self.hybrid_alpha_constructor,
+        )
+
+        meta_base = {
+            "query": query,
+            "chunk_ids_requested": chunk_ids,
+            "strong_weak_threshold": threshold,
+            "hybrid_alpha": eff_alpha,
+            "hybrid_alpha_mode": alpha_meta.get("hybrid_alpha_mode"),
+            "keyword_top1_id": alpha_meta.get("keyword_top1_id"),
+            "semantic_top1_id": alpha_meta.get("semantic_top1_id"),
+            "strong_count": len(strong_chunks),
+            "weak_count": len(weak_chunks),
+            "new_chunks_read": new_chunks_read,
+            "already_read": already_read,
+        }
+        for _k in (
+            "bm25_effectiveness_score",
+            "semantic_effectiveness_score",
+            "alpha_dat_reason",
+        ):
+            if _k in alpha_meta:
+                meta_base[_k] = alpha_meta[_k]
+
         context.add_retrieval_log(
             tool_name="read_chunk",
             tokens=total_tokens,
-            metadata={
-                "query": query,
-                "chunk_ids_requested": chunk_ids,
-                "lambda_q": lambda_q,
-                "threshold": threshold,
-                "strong_count": len(strong_chunks),
-                "weak_count": len(weak_chunks),
-                "new_chunks_read": new_chunks_read,
-                "already_read": already_read
-            }
+            metadata=meta_base,
         )
-        
+
         tool_log = {
             "retrieved_tokens": total_tokens,
             "new_chunks_count": len(new_chunks_read),
             "already_read_count": len(already_read),
-            "lambda_q": lambda_q,
-            "strong_chunks": [c['id'] for c in strong_chunks],
-            "weak_chunks": [c['id'] for c in weak_chunks]
+            "strong_weak_threshold": threshold,
+            "hybrid_alpha": eff_alpha,
+            "hybrid_alpha_mode": alpha_meta.get("hybrid_alpha_mode"),
+            "keyword_top1_id": alpha_meta.get("keyword_top1_id"),
+            "semantic_top1_id": alpha_meta.get("semantic_top1_id"),
+            "bm25_effectiveness_score": alpha_meta.get("bm25_effectiveness_score"),
+            "semantic_effectiveness_score": alpha_meta.get("semantic_effectiveness_score"),
+            "alpha_dat_reason": alpha_meta.get("alpha_dat_reason"),
+            "strong_chunks": [c["id"] for c in strong_chunks],
+            "weak_chunks": [c["id"] for c in weak_chunks],
         }
-        
+
         return tool_result, tool_log

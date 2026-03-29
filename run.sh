@@ -15,16 +15,32 @@ fi
 DATASET_NAME="${1:-novel}"
 MODE="${2:-run}" # run or eval
 LIMIT="${3:-50}"
+# 第 4 参数或 RUN_TAG：结果 predictions_<tag>.jsonl；续跑须用同一 tag（否则会换文件、从头计已完成）
+TAG="${4:-${RUN_TAG:-}}"
+# 与题目同属一套语料/索引（configs/example.yaml 里默认是 novel，换数据集时必须一致）
+CHUNKS_FILE="data/${DATASET_NAME}/chunks.json"
+INDEX_DIR="data/${DATASET_NAME}/index"
 
 if [ "$MODE" == "run" ]; then
+    TAG_ARGS=()
+    if [ -n "$TAG" ]; then
+        TAG_ARGS=(--tag "$TAG")
+    fi
     python scripts/batch_runner.py \
         --config configs/example.yaml \
         --questions "data/${DATASET_NAME}/questions.json" \
+        --chunks-file "$CHUNKS_FILE" \
+        --index-dir "$INDEX_DIR" \
         --output "results/${DATASET_NAME}/" \
-        --limit "$LIMIT"
+        --limit "$LIMIT" \
+        "${TAG_ARGS[@]}"
 fi
 
 if [ "$MODE" == "eval" ]; then
-    # 在运行前导出：ARAG_API_KEY、ARAG_BASE_URL、ARAG_MODEL（勿把密钥提交到 git）
-    python scripts/eval.py --predictions "results/${DATASET_NAME}/predictions.jsonl" --workers 10
+    if [ -n "$TAG" ]; then
+        PRED_FILE="results/${DATASET_NAME}/predictions_${TAG}.jsonl"
+    else
+        PRED_FILE="results/${DATASET_NAME}/predictions.jsonl"
+    fi
+    python scripts/eval.py --predictions "$PRED_FILE" --workers 10
 fi

@@ -6,21 +6,30 @@ Usage:
     python scripts/batch_runner.py \
         --config configs/example.yaml \
         --questions data/novel/questions.json \
-        --output results/ \
+        --output results/novel/ \
         --limit 50
+
+    # 带标签时结果写入 results/novel/predictions_<tag>.jsonl（便于区分模型/配置）
+    python scripts/batch_runner.py ... --output results/novel/ --tag gpt-4o-mini
 """
 
 import os
+import re
 import json
 import argparse
 import logging
 from pathlib import Path
 from threading import Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from tqdm import tqdm
+
 from arag import LLMClient, BaseAgent, ToolRegistry, Config
+from arag.tools.embedding_loader import (
+    embedding_local_files_only_from_config,
+    load_sentence_transformer,
+)
 from arag.tools.keyword_search import KeywordSearchTool
 from arag.tools.semantic_search import SemanticSearchTool
 from arag.tools.read_chunk import ReadChunkTool
@@ -29,6 +38,15 @@ logger = logging.getLogger(__name__)
 
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+def sanitize_run_tag(tag: Optional[str]) -> Optional[str]:
+    """文件名安全：仅保留字母数字、点、下划线、连字符。"""
+    if not tag or not str(tag).strip():
+        return None
+    s = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tag).strip())
+    s = s.strip("._-")
+    return s or None
 
 
 class BatchRunner:
@@ -41,17 +59,28 @@ class BatchRunner:
         output_dir: str,
         limit: int = None,
         num_workers: int = 10,
-        verbose: bool = False
+        verbose: bool = False,
+        run_tag: Optional[str] = None,
+        chunks_file: Optional[str] = None,
+        index_dir: Optional[str] = None,
     ):
         self.config = config
+        if chunks_file:
+            self.config.set("data.chunks_file", chunks_file)
+        if index_dir:
+            self.config.set("data.index_dir", index_dir)
         self.questions_file = Path(questions_file)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.limit = limit
         self.num_workers = num_workers
         self.verbose = verbose
-        
-        self.predictions_file = self.output_dir / "predictions.jsonl"
+        self.run_tag = sanitize_run_tag(run_tag)
+
+        if self.run_tag:
+            self.predictions_file = self.output_dir / f"predictions_{self.run_tag}.jsonl"
+        else:
+            self.predictions_file = self.output_dir / "predictions.jsonl"
         self.write_lock = Lock()
         
         self.questions = self._load_questions()
@@ -75,13 +104,16 @@ class BatchRunner:
         tools = ToolRegistry()
         tools.register(KeywordSearchTool(chunks_file=chunks_file))
         
-        # We need an embedding model for both SemanticSearch and the new ReadChunk MMR pipeline
+        # We need an embedding model for both SemanticSearch and ReadChunk (similarity ranking)
         embedding_model = None
         
         # Add semantic search if index exists
         index_file = Path(index_dir) / "sentence_index.pkl"
         if index_file.exists():
             embedding_config = self.config.get('embedding', {})
+            local_only = embedding_local_files_only_from_config(embedding_config)
+            if local_only:
+                logger.info("Embedding 仅使用本地缓存（local_files_only / ARAG_EMBEDDING_LOCAL_FILES_ONLY）")
             logger.info(
                 "Loading embedding model: %s",
                 embedding_config.get("model", "sentence-transformers/all-MiniLM-L6-v2"),
@@ -90,28 +122,32 @@ class BatchRunner:
                 chunks_file=chunks_file,
                 index_dir=index_dir,
                 model_name=embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
-                device=embedding_config.get('device')
+                device=embedding_config.get('device'),
+                local_files_only=local_only,
             )
             tools.register(semantic_search)
             embedding_model = semantic_search.embedding_model
             logger.info("Embedding model loaded successfully!")
         else:
             logger.warning("Index not found at %s, semantic search disabled", index_file)
-            # If no semantic search but we still need embedding for ReadChunk MMR
+            # If no semantic search but we still need embedding for ReadChunk
             try:
-                from sentence_transformers import SentenceTransformer
                 embedding_config = self.config.get('embedding', {})
+                local_only = embedding_local_files_only_from_config(embedding_config)
+                if local_only:
+                    logger.info("Embedding 仅使用本地缓存（ReadChunk）")
                 logger.info(
-                    "Loading embedding model for ReadChunk MMR: %s",
+                    "Loading embedding model for ReadChunk: %s",
                     embedding_config.get("model", "sentence-transformers/all-MiniLM-L6-v2"),
                 )
-                embedding_model = SentenceTransformer(
+                embedding_model = load_sentence_transformer(
                     embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
-                    device=embedding_config.get('device')
+                    device=embedding_config.get('device'),
+                    local_files_only=local_only,
                 )
             except ImportError:
                 logger.warning(
-                    "sentence-transformers not installed, ReadChunk MMR won't work properly"
+                    "sentence-transformers not installed, ReadChunk won't work properly"
                 )
         
         tools.register(ReadChunkTool(
@@ -230,6 +266,11 @@ class BatchRunner:
     
     def run(self):
         """Run batch processing."""
+        # 续跑：仅从此文件读取已完成 qid，并 append 到同一路径（与 tag 绑定，不会误用 predictions.jsonl）
+        logger.info(
+            "断点续跑目标文件（请与上次使用相同的 --output 与 --tag）: %s",
+            self.predictions_file.resolve(),
+        )
         completed_qids = self._load_completed_qids()
         
         # Filter pending questions
@@ -239,6 +280,9 @@ class BatchRunner:
         logger.info("Total questions: %s", len(self.questions))
         logger.info("Completed: %s", len(completed_qids))
         logger.info("Pending: %s", len(pending))
+        if self.run_tag:
+            logger.info("Run tag: %s", self.run_tag)
+        logger.info("Predictions file: %s", self.predictions_file)
         
         if not pending:
             logger.info("All questions completed!")
@@ -254,13 +298,13 @@ class BatchRunner:
                 future = executor.submit(self._process_one, item, agent)
                 futures[future] = item.get('qid') or item.get('id')
             
-            with tqdm(total=len(pending), desc="Processing") as pbar:
+            with tqdm(total=len(pending), desc="Processing", unit="q") as pbar:
                 for future in as_completed(futures):
                     qid = futures[future]
                     try:
                         result = future.result()
                         self._append_prediction(result)
-                    except Exception as e:
+                    except Exception:
                         logger.exception("Error processing %s", qid)
                     pbar.update(1)
         
@@ -275,7 +319,26 @@ def main():
     parser.add_argument("--limit", "-l", type=int, default=None, help="Limit number of questions")
     parser.add_argument("--workers", "-w", type=int, default=10, help="Number of workers")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
-    
+    parser.add_argument(
+        "--tag",
+        "-t",
+        type=str,
+        default=None,
+        help="结果写入 predictions_<tag>.jsonl；断点续跑须与上次相同的 -o 与本参数，否则会写到另一文件",
+    )
+    parser.add_argument(
+        "--chunks-file",
+        type=str,
+        default=None,
+        help="覆盖配置中的 data.chunks_file（应与 questions 所属数据集一致）",
+    )
+    parser.add_argument(
+        "--index-dir",
+        type=str,
+        default=None,
+        help="覆盖配置中的 data.index_dir（语义检索 sentence_index.pkl 所在目录）",
+    )
+
     args = parser.parse_args()
     
     logging.basicConfig(
@@ -293,6 +356,9 @@ def main():
         limit=args.limit,
         num_workers=args.workers,
         verbose=args.verbose,
+        run_tag=args.tag,
+        chunks_file=args.chunks_file,
+        index_dir=args.index_dir,
     )
     
     runner.run()

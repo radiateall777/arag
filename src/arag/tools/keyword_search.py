@@ -2,9 +2,10 @@
 
 import json
 import re
-from typing import Any, Dict, List, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from arag.tools.base import BaseTool
+from arag.tools.search_topk_config import resolve_top_k, search_top_k_limits
 
 if TYPE_CHECKING:
     from arag.core.context import AgentContext
@@ -51,6 +52,7 @@ class KeywordSearchTool(BaseTool):
         return "keyword_search"
     
     def get_schema(self) -> Dict[str, Any]:
+        top_k_default, top_k_max = search_top_k_limits()
         return {
             "type": "function",
             "function": {
@@ -81,8 +83,12 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
                         },
                         "top_k": {
                             "type": "integer",
-                            "description": "Number of top-ranked chunks to return (default: 5, max: 20)",
-                            "default": 5
+                            "description": (
+                                f"Number of top-ranked chunks to return "
+                                f"(default from env ARAG_SEARCH_TOP_K_DEFAULT: {top_k_default}, "
+                                f"max ARAG_SEARCH_TOP_K_MAX: {top_k_max})"
+                            ),
+                            "default": top_k_default,
                         }
                     },
                     "required": ["keywords"]
@@ -90,8 +96,13 @@ RETURNS: Abbreviated snippets marked with "..." showing where keywords appear. T
             }
         }
     
-    def execute(self, context: 'AgentContext', keywords: List[str], top_k: int = 5) -> Tuple[str, Dict[str, Any]]:
-        top_k = min(top_k, 20)
+    def execute(
+        self,
+        context: "AgentContext",
+        keywords: List[str],
+        top_k: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        top_k = resolve_top_k(top_k)
         
         scored_chunks = []
         for chunk in self.chunks:

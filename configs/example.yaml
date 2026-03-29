@@ -22,16 +22,20 @@ embedding:
   model: "Qwen/Qwen3-Embedding-0.6B"
   device: "cuda:0"
   batch_size: 16
+  # true：只读本地 HF 缓存，不连 Hub（避免每次元数据/版本检查）；首次下载模型时请改为 false 或删掉本行
+  local_files_only: true
 
 agent:
   max_loops: 15
   max_token_budget: 128000
   verbose: false
 
+# 语料与索引路径；直接跑 python batch_runner 时请改成当前数据集。
+# run.sh 会用 --chunks-file / --index-dir 按第 1 参数数据集覆盖此处，避免错用 novel。
 data:
   chunks_file: "data/novel/chunks.json"
   questions_file: "data/novel/questions.json"
-  index_dir: "data/novel/index"
+  # index_dir: "data/novel/index"
 
 output:
   results_dir: "results/"
