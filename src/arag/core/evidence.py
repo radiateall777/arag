@@ -65,7 +65,7 @@ class EvidenceBuilder:
     """
 
     # Minimum similarity to consider a sentence as evidence for a sub-query.
-    DEFAULT_THRESHOLD = 0.35
+    DEFAULT_THRESHOLD = 0.6
 
     # Maximum number of evidence sentences to keep per chunk per sub-query.
     MAX_PER_CHUNK_PER_SQ = 3

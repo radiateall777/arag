@@ -226,13 +226,16 @@ Response:"""
             with open(output_predictions_path, "w", encoding="utf-8") as f:
                 json.dump(self.prediction_results, f, ensure_ascii=False, indent=4)
         
-        # Save summary
+        # Save summary and errors
         if base_name.endswith('.jsonl'):
             summary_name = base_name.replace('.jsonl', '_eval_summary.json')
+            errors_name = base_name.replace('.jsonl', '_errors.jsonl')
         elif base_name.endswith('.json'):
             summary_name = base_name.replace('.json', '_eval_summary.json')
+            errors_name = base_name.replace('.json', '_errors.json')
         else:
             summary_name = "eval_summary.json"
+            errors_name = "eval_errors.jsonl"
         
         summary_path = os.path.join(actual_output_dir, summary_name)
         with open(summary_path, "w", encoding="utf-8") as f:
@@ -253,6 +256,20 @@ Response:"""
             }, f, ensure_ascii=False, indent=4)
         
         logger.info(f"Summary saved to: {summary_path}")
+        
+        # Extract and save errors (LLM accuracy < 1.0 or status == failed)
+        errors_path = os.path.join(actual_output_dir, errors_name)
+        error_results = [p for p in self.prediction_results if p.get("llm_accuracy", 0) < 1.0 or p.get("status") == "failed"]
+        
+        if errors_name.endswith('.jsonl'):
+            with open(errors_path, "w", encoding="utf-8") as f:
+                for p in error_results:
+                    f.write(json.dumps(p, ensure_ascii=False) + '\n')
+        else:
+            with open(errors_path, "w", encoding="utf-8") as f:
+                json.dump(error_results, f, ensure_ascii=False, indent=4)
+                
+        logger.info(f"Saved {len(error_results)} error cases to: {errors_path}")
         
         return llm_accuracy, contain_accuracy
 

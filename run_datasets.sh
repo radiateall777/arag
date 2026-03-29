@@ -3,7 +3,7 @@
 # Configuration
 DATASETS=("2wikimultihop")
 WORKERS=10
-LIMIT=200 # Set this to e.g. "--limit 10" if you only want to test a few examples
+LIMIT=50 # Set this to e.g. "--limit 10" if you only want to test a few examples
 
 # Inference model configuration
 export ARAG_API_KEY="sk-U0RcpknLXEhg4qpmCj8cUhbXbRqa3mucsW1eqN1N0556C8WA"
