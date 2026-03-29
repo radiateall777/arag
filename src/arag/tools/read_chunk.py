@@ -4,12 +4,17 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 
 from arag.tools.base import BaseTool
 from arag.tools.prompts import prompt_decide_alpha_dat_style
+from arag.tools.semantic_search import SemanticSearchTool
+
+# 无 semantic 索引时，read_chunk 独占嵌入调用，与并发 worker 串行化
+_read_chunk_embed_fallback_lock = threading.Lock()
 
 if TYPE_CHECKING:
     from arag.core.context import AgentContext
@@ -26,18 +31,21 @@ logger = logging.getLogger(__name__)
 
 
 def compute_alpha_from_scores(bm25_score: int, semantic_score: int) -> float:
-    """DAT 风格：由 BM25 / 语义两篇 chunk 的有效性整数分（0–5）映射到 α。"""
-    if bm25_score == 0 and semantic_score == 0:
-        alpha = 0.5
-    elif semantic_score == 5 and bm25_score != 5:
-        alpha = 1.0
-    elif bm25_score == 5 and semantic_score != 5:
-        alpha = 0.0
-    else:
-        denom = bm25_score + semantic_score
-        alpha = semantic_score / denom if denom > 0 else 0.5
-
-    return float(round(alpha, 1))
+    """
+    DAT 风格分数 → α：用相对贡献比例，并向 0.5 收缩，避免一边 5 分另一边非 5 时把 α 钉死在 0/1。
+    """
+    try:
+        b = float(max(0, min(5, int(round(float(bm25_score))))))
+        s = float(max(0, min(5, int(round(float(semantic_score))))))
+    except (TypeError, ValueError):
+        return 0.5
+    if b <= 0.0 and s <= 0.0:
+        return 0.5
+    ratio = s / (b + s)
+    # 收缩：ratio∈[0,1] 映射到以 0.5 为中心的较窄区间，保留方向但不过度压死某一通道
+    shrink = 0.5
+    alpha = 0.5 + (1.0 - shrink) * (ratio - 0.5)
+    return float(round(max(0.22, min(0.78, alpha)), 3))
 
 
 def _extract_first_json_object(text: str) -> Optional[Dict[str, Any]]:
@@ -85,15 +93,12 @@ def _tokenize_alnum(text: str) -> List[str]:
     return re.findall(r"[a-z0-9]+", (text or "").lower())
 
 
-def _min_max_norm_01(values: np.ndarray) -> np.ndarray:
-    """Normalize array to [0, 1] across candidates; degenerate → 0.5."""
-    v = np.asarray(values, dtype=float)
-    if v.size == 0:
-        return v
-    lo, hi = float(v.min()), float(v.max())
+def _norm_to_01_with_bounds(val: float, lo: float, hi: float) -> float:
+    """用全库（或其它固定）上下界把单点原始分映射到 [0,1]，避免在小候选集上重算分布。"""
     if hi <= lo:
-        return np.full_like(v, 0.5)
-    return (v - lo) / (hi - lo)
+        return 0.5
+    x = (float(val) - lo) / (hi - lo)
+    return float(max(0.0, min(1.0, x)))
 
 
 def _bm25_raw_scores(
@@ -145,20 +150,23 @@ def _bm25_raw_scores(
 
 
 class ReadChunkTool(BaseTool):
-    """Read and summarize multiple chunks: hybrid relevance → strong/weak (τ) → merge."""
+    """Read and summarize multiple chunks: hybrid relevance → strong/weak (τ = s₁ − kσ) → merge."""
 
     def __init__(
         self,
         chunks_file: str,
         llm_client: "LLMClient",
         embedding_model: "SentenceTransformer",
-        n_sigma: float = 0.5,
+        strong_weak_k: float = 0.5,
         hybrid_alpha: float = 0.5,
+        semantic_search_tool: Optional["SemanticSearchTool"] = None,
     ):
         self.chunks_file = chunks_file
         self.llm_client = llm_client
         self.embedding_model = embedding_model
-        self.n_sigma = n_sigma
+        # 与 SemanticSearch 共用同一模型实例；若传入工具则用语料库句向量索引算语义分，避免对全文重复 encode
+        self._semantic_search = semantic_search_tool
+        self.strong_weak_k = float(strong_weak_k)
         self.hybrid_alpha_constructor = float(max(0.0, min(1.0, hybrid_alpha)))
         env_alpha = os.getenv("READ_CHUNK_HYBRID_ALPHA")
         if env_alpha is not None and str(env_alpha).strip() != "":
@@ -181,6 +189,12 @@ class ReadChunkTool(BaseTool):
         if not HAS_TIKTOKEN:
             raise ImportError("tiktoken required. Install: pip install tiktoken")
         self.tokenizer = tiktoken.encoding_for_model("gpt-4o")
+
+    @property
+    def _embed_lock(self):
+        if self._semantic_search is not None:
+            return SemanticSearchTool._embedding_lock
+        return _read_chunk_embed_fallback_lock
 
     def _load_chunks(self) -> List[Dict[str, Any]]:
         with open(self.chunks_file, "r", encoding="utf-8") as f:
@@ -226,8 +240,9 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
                             "type": "string",
                             "description": (
                                 "The original user query or current research question. "
-                                "Used for BM25 + embedding: dynamic hybrid alpha comes from corpus-wide "
-                                "BM25 top-1 vs semantic top-1 for DAT effectiveness scores → hybrid α (unless READ_CHUNK_HYBRID_ALPHA is set)."
+                                "Used for BM25 + embedding: hybrid scores use full-corpus BM25/semantic scales; "
+                                "dynamic α comes from DAT scores on the BM25-top1 vs semantic-top1 within this call's chunk_ids "
+                                "(unless READ_CHUNK_HYBRID_ALPHA is set)."
                             ),
                         },
                         "chunk_ids": {
@@ -246,31 +261,65 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         texts = [str(c.get("text") or "") for c in self.chunks]
         return ids, texts
 
-    def _encode_texts_batched(self, texts: List[str]) -> np.ndarray:
-        """Encode many texts; avoids OOM on large corpora."""
-        if not texts:
-            return np.zeros((0, 1), dtype=float)
-        parts: List[np.ndarray] = []
-        bs = self._embed_batch_size
-        for i in range(0, len(texts), bs):
-            batch = texts[i : i + bs]
-            emb = self.embedding_model.encode(
-                batch,
-                normalize_embeddings=True,
-                show_progress_bar=False,
+    def _chunk_semantic_scores_from_index(
+        self, query: str, chunk_ids: List[str]
+    ) -> np.ndarray:
+        """
+        使用 semantic_search 已建好的句向量矩阵：只 encode(query)，不对 chunk 全文再编码。
+        每个 chunk 的分数取该 chunk 下所有句子的相似度最大值（与 semantic_search 聚合方式一致）。
+        """
+        st = self._semantic_search
+        if st is None:
+            raise RuntimeError("semantic_search_tool required for index-based scoring")
+        with self._embed_lock:
+            q_emb = self.embedding_model.encode(
+                query, normalize_embeddings=True, show_progress_bar=False
             )
-            parts.append(np.asarray(emb, dtype=float))
-        return np.vstack(parts)
-
-    def _corpus_semantic_raw(self, query: str, doc_texts: List[str]) -> np.ndarray:
-        q = self.embedding_model.encode(
-            query, normalize_embeddings=True, show_progress_bar=False
+        qv = np.asarray(q_emb, dtype=float).ravel()
+        sims = np.dot(st.embeddings, qv)
+        best: Dict[str, float] = {}
+        stc = st.sentence_to_chunk
+        n = min(len(sims), len(stc))
+        for i in range(n):
+            key = str(stc[i])
+            s = float(sims[i])
+            prev = best.get(key)
+            if prev is None or s > prev:
+                best[key] = s
+        return np.array(
+            [float(best.get(str(cid), 0.0)) for cid in chunk_ids], dtype=float
         )
-        qv = np.asarray(q, dtype=float).ravel()
-        doc_embs = self._encode_texts_batched(doc_texts)
-        if doc_embs.size == 0:
+
+    def _corpus_semantic_raw_by_encoding(
+        self, query: str, doc_texts: List[str]
+    ) -> np.ndarray:
+        """无索引时对文档全文批量 encode（仅 query + 各 doc 各一次）。"""
+        if not doc_texts:
             return np.zeros(0, dtype=float)
+        with self._embed_lock:
+            q_emb = self.embedding_model.encode(
+                query, normalize_embeddings=True, show_progress_bar=False
+            )
+            qv = np.asarray(q_emb, dtype=float).ravel()
+            parts: List[np.ndarray] = []
+            bs = self._embed_batch_size
+            for i in range(0, len(doc_texts), bs):
+                batch = doc_texts[i : i + bs]
+                emb = self.embedding_model.encode(
+                    batch,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+                parts.append(np.asarray(emb, dtype=float))
+        doc_embs = np.vstack(parts)
         return np.dot(doc_embs, qv)
+
+    def _corpus_semantic_raw(
+        self, query: str, corpus_ids: List[str], corpus_texts: List[str]
+    ) -> np.ndarray:
+        if self._semantic_search is not None:
+            return self._chunk_semantic_scores_from_index(query, corpus_ids)
+        return self._corpus_semantic_raw_by_encoding(query, corpus_texts)
 
     def _llm_generate_hybrid_alpha(
         self,
@@ -322,11 +371,18 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
             logger.warning("[read_chunk] LLM hybrid alpha (DAT) failed: %s", e)
             return None, extra
 
-    def _resolve_hybrid_alpha(self, query: str) -> Tuple[float, Dict[str, Any]]:
+    def _resolve_hybrid_alpha(
+        self,
+        query: str,
+        chunks_data: List[Dict[str, str]],
+        corpus_ids: List[str],
+        corpus_texts: List[str],
+        raw_bm25_full: np.ndarray,
+        raw_sem_full: np.ndarray,
+    ) -> Tuple[float, Dict[str, Any]]:
         """
-        默认：全语料 BM25 top-1 与语义 top-1；同一 chunk → α=0.5；
-        不同 chunk → DAT 提示词让 LLM 输出 bm25_score / semantic_score（0–5），再按规则算 α。
-        设置 READ_CHUNK_HYBRID_ALPHA 时返回固定值。
+        在当前 read_chunk 候选集内：BM25 最高分 chunk 与语义最高分 chunk 作为 DAT 对；
+        全库原始分由调用方事先算好并传入。设置 READ_CHUNK_HYBRID_ALPHA 时返回固定值。
         """
         meta: Dict[str, Any] = {
             "hybrid_alpha_mode": "fixed_env",
@@ -336,36 +392,47 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         if self._fixed_hybrid_alpha is not None:
             return self._fixed_hybrid_alpha, meta
 
-        meta["hybrid_alpha_mode"] = "llm_dat_scores_top1_pair"
-        ids, texts = self._corpus_ids_and_texts()
-        if not ids:
+        if not corpus_ids or raw_bm25_full.size != len(corpus_ids):
+            return self.hybrid_alpha_constructor, meta
+        if raw_sem_full.shape[0] != len(corpus_ids):
             return self.hybrid_alpha_constructor, meta
 
-        raw_bm25 = _bm25_raw_scores(query, texts)
-        try:
-            raw_sem = self._corpus_semantic_raw(query, texts)
-        except Exception as e:
-            logger.warning(
-                "[read_chunk] corpus semantic encode failed, alpha fallback: %s", e
-            )
+        meta["hybrid_alpha_mode"] = "llm_dat_scores_candidate_top1_pair"
+        id_to_idx = {str(corpus_ids[i]): i for i in range(len(corpus_ids))}
+        cand_idxs: List[int] = []
+        for c in chunks_data:
+            cid = str(c["id"])
+            if cid in id_to_idx:
+                cand_idxs.append(id_to_idx[cid])
+        if not cand_idxs:
+            meta["hybrid_alpha_mode"] = "no_candidate_in_corpus_map"
             return self.hybrid_alpha_constructor, meta
 
-        if raw_sem.shape[0] != len(ids):
-            return self.hybrid_alpha_constructor, meta
-
-        kw_i = int(np.argmax(raw_bm25))
-        sem_i = int(np.argmax(raw_sem))
-        meta["keyword_top1_id"] = ids[kw_i]
-        meta["semantic_top1_id"] = ids[sem_i]
-
-        if kw_i == sem_i:
-            meta["hybrid_alpha_mode"] = "same_top1_balanced"
+        if len(cand_idxs) == 1:
+            only_i = cand_idxs[0]
+            meta["hybrid_alpha_mode"] = "single_candidate_balanced"
+            meta["keyword_top1_id"] = corpus_ids[only_i]
+            meta["semantic_top1_id"] = corpus_ids[only_i]
             return 0.5, meta
 
-        kw_text = texts[kw_i]
-        sem_text = texts[sem_i]
+        bm25_cand = raw_bm25_full[np.array(cand_idxs, dtype=int)]
+        sem_cand = raw_sem_full[np.array(cand_idxs, dtype=int)]
+        kw_local = int(np.argmax(bm25_cand))
+        sem_local = int(np.argmax(sem_cand))
+        kw_i = cand_idxs[kw_local]
+        sem_i = cand_idxs[sem_local]
+
+        meta["keyword_top1_id"] = corpus_ids[kw_i]
+        meta["semantic_top1_id"] = corpus_ids[sem_i]
+
+        if kw_i == sem_i:
+            meta["hybrid_alpha_mode"] = "same_candidate_top1_balanced"
+            return 0.5, meta
+
+        kw_text = corpus_texts[kw_i]
+        sem_text = corpus_texts[sem_i]
         generated, dat_extra = self._llm_generate_hybrid_alpha(
-            query, ids[kw_i], kw_text, ids[sem_i], sem_text
+            query, corpus_ids[kw_i], kw_text, corpus_ids[sem_i], sem_text
         )
         meta.update(dat_extra)
         if generated is None:
@@ -382,31 +449,56 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         self, query: str, chunks_data: List[Dict[str, str]]
     ) -> List[Tuple[Dict[str, str], float]]:
         """
-        HybridScore = alpha * semantic_norm + (1 - alpha) * bm25_norm,
-        each raw score min-max normalized to [0, 1] over current candidates.
-        Returns chunks sorted by HybridScore descending.
+        全库上算 BM25 与语义原始分，用全库 min/max 将各候选映射到 [0,1] 后再线性混合（避免仅在候选集内重算 BM25 / min-max）。
+        α 由当前候选集内的 BM25-top1 与语义-top1 的 DAT 分数决定。
         """
         if not chunks_data:
             return []
 
-        alpha, meta = self._resolve_hybrid_alpha(query)
+        corpus_ids, corpus_texts = self._corpus_ids_and_texts()
+        if not corpus_ids:
+            return []
+
+        raw_bm25_full = _bm25_raw_scores(query, corpus_texts)
+        try:
+            raw_sem_full = self._corpus_semantic_raw(query, corpus_ids, corpus_texts)
+        except Exception as e:
+            logger.warning("[read_chunk] full-corpus semantic scores failed: %s", e)
+            raw_sem_full = np.zeros(len(corpus_ids), dtype=float)
+
+        if raw_sem_full.shape[0] != len(corpus_ids):
+            raw_sem_full = np.zeros(len(corpus_ids), dtype=float)
+
+        alpha, meta = self._resolve_hybrid_alpha(
+            query,
+            chunks_data,
+            corpus_ids,
+            corpus_texts,
+            raw_bm25_full,
+            raw_sem_full,
+        )
         self._last_alpha_meta = dict(meta)
         self._last_alpha_meta["hybrid_alpha_effective"] = alpha
 
-        chunk_texts = [c["text"] for c in chunks_data]
-        query_emb = self.embedding_model.encode(
-            query, normalize_embeddings=True, show_progress_bar=False
-        )
-        chunk_embs = self.embedding_model.encode(
-            chunk_texts, normalize_embeddings=True, show_progress_bar=False
-        )
-        raw_sem = np.dot(chunk_embs, np.asarray(query_emb, dtype=float).ravel())
+        bm25_lo = float(np.min(raw_bm25_full))
+        bm25_hi = float(np.max(raw_bm25_full))
+        sem_lo = float(np.min(raw_sem_full))
+        sem_hi = float(np.max(raw_sem_full))
 
-        raw_bm25 = _bm25_raw_scores(query, chunk_texts)
-
-        sem_01 = _min_max_norm_01(raw_sem)
-        bm25_01 = _min_max_norm_01(raw_bm25)
-        hybrid = alpha * sem_01 + (1.0 - alpha) * bm25_01
+        id_to_idx = {str(corpus_ids[i]): i for i in range(len(corpus_ids))}
+        hybrid = np.zeros(len(chunks_data), dtype=float)
+        for i, c in enumerate(chunks_data):
+            idx = id_to_idx.get(str(c["id"]))
+            if idx is None:
+                hybrid[i] = 0.0
+                continue
+            bm25_n = _norm_to_01_with_bounds(
+                float(raw_bm25_full[idx]), bm25_lo, bm25_hi
+            )
+            sem_n = _norm_to_01_with_bounds(
+                float(raw_sem_full[idx]), sem_lo, sem_hi
+            )
+            hybrid[i] = alpha * sem_n + (1.0 - alpha) * bm25_n
 
         order = list(np.argsort(-hybrid))
         ranked = [
@@ -426,16 +518,19 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
         self, scored_chunks: List[Tuple[Dict[str, str], float]]
     ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], float]:
         """
-        tau = mean(HybridScore) - n_sigma * std(HybridScore).
-        strong: score >= tau; weak: score < tau.
+        τ = s₁ − k·σ，s₁ 为当前候选最高 hybrid 分，σ 为候选 hybrid 分的标准差，k = strong_weak_k。
+        strong: s_i ≥ τ；weak: s_i < τ。
         """
         if not scored_chunks:
             return [], [], 0.0
 
         scores = np.array([s for _, s in scored_chunks], dtype=float)
-        mu = float(np.mean(scores))
+        s1 = float(np.max(scores))
         sigma = float(np.std(scores))
-        tau = mu - self.n_sigma * sigma
+        if not np.isfinite(sigma):
+            sigma = 0.0
+        k = self.strong_weak_k
+        tau = s1 - k * sigma
 
         strong: List[Dict[str, str]] = []
         weak: List[Dict[str, str]] = []
@@ -446,10 +541,10 @@ Note: Previously read chunks will be marked as already seen to avoid redundant i
                 weak.append(chunk)
 
         logger.debug(
-            "[read_chunk] step3_strong_weak: n_sigma=%.3f mu=%.4f sigma=%.4f tau=%.4f | "
+            "[read_chunk] step3_strong_weak: k=%.3f s1=%.4f sigma=%.4f tau=%.4f | "
             "n_strong=%d n_weak=%d strong_ids=%s weak_ids=%s",
-            self.n_sigma,
-            mu,
+            k,
+            s1,
             sigma,
             tau,
             len(strong),

@@ -6,8 +6,8 @@ from typing import Optional, Tuple
 
 def search_top_k_limits() -> Tuple[int, int]:
     """返回 (default, max)，均 >= 1，且 default <= max。"""
-    default = max(1, int(os.getenv("ARAG_SEARCH_TOP_K_DEFAULT", "5")))
-    max_k = max(1, int(os.getenv("ARAG_SEARCH_TOP_K_MAX", "20")))
+    default = max(1, int(os.getenv("ARAG_SEARCH_TOP_K_DEFAULT", "10")))
+    max_k = max(1, int(os.getenv("ARAG_SEARCH_TOP_K_MAX", "30")))
     if default > max_k:
         default = max_k
     return default, max_k

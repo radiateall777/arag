@@ -1,21 +1,70 @@
 def prompt_merge_weak_chunks(query: str, combined_weak_text: str) -> str:
     return f"""
 Task:
-Merge the weak chunks into a single weak_evidence context for the Query.
+Construct one weak_evidence text for the Query by merging the weak chunks.
 
 Goal:
-Construct one compact evidence text by selectively extracting and combining useful content from the weak chunks.
-These chunks are individually weak signals, but together they may contain complementary clues.
+Keep only the useful complementary evidence from the weak chunks.
+These chunks are individually weak, but some may contain bridge facts, entity clues, or partial answer-bearing information.
 
 Instructions:
-• Selective Retention: Extract only sentences or phrases that are relevant to the Query.
-• Strict Verbatim Policy: Keep all retained text exactly as written in the original chunks. Do not paraphrase, rewrite, summarize, or simplify.
-• Complementarity: Prefer content that adds new clues, relations, entities, dates, numbers, or bridge facts not already covered by other retained weak chunks.
-• Deduplication: If multiple weak chunks express the same point, keep only the clearest or most specific original wording once.
-• Pruning: Remove content that is irrelevant, generic, repetitive, or not useful for answering the Query.
-• If none of the weak chunks contain useful complementary evidence for the Query, output an empty string.
-• No Generation: Do not answer the Query. Do not add transitions, explanations, or outside knowledge.
-• Output: Provide only the merged verbatim weak_evidence text.
+• Extractive Only:
+  Keep only exact sentences or exact phrases from the original weak chunks.
+  Do not paraphrase, summarize, rewrite, simplify, or explain.
+
+• Query Relevance:
+  Retain text only if it is relevant to the Query.
+  Relevance includes:
+  – identifying the target entity
+  – identifying the queried relation or attribute
+  – providing a bridge between the target entity and the answer-bearing fact
+  – providing a precise supporting detail such as a date, place, name, title, or relation
+
+• Complementarity:
+  Prefer retained text that adds information not already provided by other retained weak chunks.
+  Weak evidence should capture complementary clues, not repeated background.
+
+• Deduplication:
+  If multiple weak chunks contain the same fact, keep only one original wording:
+  – prefer the most specific version
+  – prefer the version with the clearest entity/relation expression
+  – prefer a full sentence over a shorter phrase when both express the same fact
+
+• Bridge-Fact Priority:
+  Give priority to text that helps connect:
+  – entity -> relation
+  – relation -> answer-bearing fact
+  – one hop of a multi-hop reasoning chain to another
+
+• Pruning:
+  Remove text that is:
+  – generic background
+  – only topically related but not useful for answering the Query
+  – repetitive
+  – misleading because it refers to a different but similar entity
+
+• Conservative Merge Policy:
+  If two weak chunks are not clearly complementary, do not force them into one abstract summary.
+  Simply keep the individually useful extracted spans in their original wording.
+
+• Ordering:
+  Preserve the original local order of retained spans as much as possible.
+  Do not invent new ordering logic unless necessary to place clearly connected evidence together.
+
+• No Generation:
+  Do not answer the Query.
+  Do not add transition words, explanations, interpretations, or outside knowledge.
+  Do not infer unstated facts.
+
+• Empty Case:
+  If none of the weak chunks contain useful complementary evidence for the Query, output an empty string.
+
+• Output:
+  Provide only the merged weak_evidence text.
+  Output only extracted original text.
+  Do not output JSON.
+  Do not output bullet points.
+  Do not output explanations.
 
 Input Data:
 Query:
@@ -30,99 +79,99 @@ Output:
 def prompt_merge_strong_with_weak(query: str, strong_text: str, weak_evidence: str) -> str:
     return f"""
 Task:
-Construct a final evidence text by using the Strong Chunks as the primary anchors and integrating only useful missing details from the Weak Evidence.
+Construct the final evidence text for the Query by using the Strong Chunks as anchors and adding only missing useful details from the Weak Evidence.
 
 Goal:
-Produce one final merged evidence text that is directly useful for answering the Query.
-The Strong Chunks are the main backbone. The Weak Evidence is supplementary only.
+Produce one final evidence text that is directly useful for answering the Query.
+The Strong Chunks provide the main evidence backbone.
+The Weak Evidence may only supplement missing details, bridge facts, or disambiguating information.
 
 Instructions:
 
 • Role Definition:
-  – Strong Chunks are the Anchor (Primary Context).
-  – Weak Evidence is Supplementary Material.
+  – Strong Chunks = Anchor / Primary Evidence
+  – Weak Evidence = Supplement / Missing-detail Evidence
 
-• Strict Verbatim Policy:
-  Extract exact sentences or phrases from the input text only.
-  Do not rewrite, paraphrase, summarize, simplify, or modify any wording.
-  Do not merge sentences by rewriting them.
-  Do not generate connective phrases or explanatory text.
+• Extractive Only:
+  Keep only exact sentences or exact phrases from the input text.
+  Do not paraphrase, summarize, simplify, rewrite, or explain.
+  Do not generate connective text.
+  Do not fuse two spans by rewriting them into a new sentence.
+
+• Anchor Preservation:
+  Preserve the Strong Chunks as the main backbone.
+  Do not alter, replace, or weaken the core facts already present in the Strong Chunks.
 
 • Query Target Preservation:
-  First identify:
-  – the target entity or entities in the Query
-  – the target relation or target attribute requested by the Query
-  Examples of target attributes/relations include: birthplace, spouse, nationality, parent, founder, capital, date, composer, director, etc.
+  First identify from the Query:
+  – the target entity or entities
+  – the target relation or target attribute
+  Examples: birthplace, spouse, nationality, director, composer, parent, founder, release date, etc.
 
-  Any exact sentence or phrase that directly states the answer-bearing relation or attribute for the target entity MUST be preserved verbatim.
-  Such answer-bearing spans must not be removed even if they are short, isolated, or seem less descriptive than surrounding context.
+  Any exact span in the Strong Chunks or Weak Evidence that directly expresses the answer-bearing relation or attribute for the target entity must be retained verbatim.
 
 • Priority Rule:
-  When selecting among relevant content, always prioritize:
-  1. exact answer-bearing spans
-  2. spans that identify the correct target entity
-  3. spans that provide necessary bridge information linking the Query to the answer-bearing span
-  4. general background context
+  When deciding what to keep, prioritize in this order:
+  1. direct answer-bearing spans
+  2. spans that correctly identify the target entity
+  3. spans that bridge the reasoning chain
+  4. minimal supporting background
 
-  General background should be kept only if it helps disambiguate the entity or supports the reasoning chain.
+• Processing Strong Chunks:
+  Retain all relevant anchor evidence from the Strong Chunks.
+  Remove only text that is completely irrelevant and does not help with:
+  – target entity identification
+  – target relation / attribute
+  – bridge reasoning
+  – direct answer-bearing support
 
-• Processing Strong Chunks (Anchor):
-  Retain all sentences or phrases in the Strong Chunks that are relevant to the Query.
-  Preserve the original order and logical flow of the Strong Chunks as much as possible.
-  Remove only parts that are completely irrelevant to the Query and do not help identify:
-  – the target entity
-  – the target relation/attribute
-  – the bridge from the Query to the answer-bearing fact
+• Processing Weak Evidence:
+  Retain text from Weak Evidence only if BOTH conditions hold:
+  – it is strictly relevant to the Query
+  – it adds useful information not already present in the retained Strong Chunks
 
-• Processing Weak Evidence (Supplement):
-  Extract text from Weak Evidence only if BOTH conditions hold:
-  – It is strictly relevant to the Query.
-  – It contains useful information not already present in the retained Strong Chunks.
-
-  Prefer weak evidence that:
-  – disambiguates the target entity
-  – fills a missing bridge in the reasoning chain
-  – states a missing answer-bearing fact
-  – adds a precise entity, date, place, number, title, or relation that is absent from the Strong Chunks
-
-  Do NOT use weak evidence if it only provides generic background or repeats what is already stated in the Strong Chunks.
-
-• Deduplication:
-  Do not repeat information already present in the retained Strong Chunks.
-  If the Weak Evidence and Strong Chunks express the same fact, keep only the clearest and most answer-useful original wording once.
-
-• Assembly:
-  Use the retained Strong Chunks as the main backbone.
-  Insert selected unique material from the Weak Evidence only where it adds:
-  – missing bridge information
-  – missing answer-bearing detail
+  Useful additions include:
+  – missing answer-bearing facts
   – entity disambiguation
-  – complementary query-relevant context
+  – bridge facts connecting two hops
+  – precise dates, places, names, titles, and relations not already stated
 
-  Preserve the original order and logical flow of the Strong Chunks as much as possible.
-  Do not let Weak Evidence replace or override the core factual backbone of the Strong Chunks unless the Strong Chunks do not contain that fact at all.
+  Do NOT retain weak evidence that:
+  – repeats the Strong Chunks
+  – adds only generic background
+  – introduces a different but similar entity
+  – changes the meaning of already-supported anchor facts
 
 • Anti-Drift Constraint:
-  Do not replace a clearly identified entity, relation, or attribute in the Strong Chunks with a different one from Weak Evidence unless the Strong Chunks lack that information entirely.
-  Weak Evidence is for supplementation, not factual substitution.
+  Weak Evidence may supplement the Strong Chunks, but must not override them.
+  If Strong Chunks already contain a clear entity, relation, or attribute, do not replace it with an alternative from Weak Evidence.
+
+• Deduplication:
+  If Strong Chunks and Weak Evidence contain the same fact, keep only one original wording:
+  – prefer the clearer and more answer-bearing version
+  – prefer the Strong Chunk version unless the Weak Evidence is strictly more explicit
+
+• Assembly:
+  Keep the Strong Chunks as the main structure.
+  Insert only the selected weak spans where they fill a missing detail or bridge.
+  Preserve the original order of Strong Chunks as much as possible.
+  Preserve the original wording of all retained text.
+
+• Conservative Policy:
+  If Weak Evidence adds no unique query-relevant information, return only the retained Strong Chunks.
 
 • No Generation:
   Do not answer the Query.
-  Do not add interpretations, transitions, explanations, or external knowledge.
+  Do not add explanations, interpretations, transitions, or external knowledge.
   Do not infer unstated facts.
-  Do not generate any text beyond extracted verbatim spans from the inputs.
-
-• Empty / No-Use Case:
-  If Weak Evidence adds no unique query-relevant information beyond the retained Strong Chunks,
-  return only the retained Strong Chunks.
 
 • Output:
-  Provide only the final merged verbatim evidence text.
-  Do not output bullet points.
+  Provide only the final merged evidence text.
+  Output only extracted original text.
   Do not output JSON.
+  Do not output bullet points.
   Do not output explanations.
   Do not output headers.
-  Output only the merged text.
 
 Input Data:
 Query:
@@ -145,8 +194,8 @@ def prompt_decide_alpha_dat_style(
 Task:
 For the Query below, evaluate how useful each of two top-1 retrieval results is for answering the query.
 
-- The first chunk is the corpus top-1 under a lexical (BM25-style) ranking for this query.
-- The second chunk is the corpus top-1 under an embedding-similarity ranking for this query.
+- The first chunk is the top-1 among the **current candidate chunk set** under a lexical (BM25-style) ranking computed on the full corpus (same query).
+- The second chunk is the top-1 among that **same candidate set** under an embedding-similarity ranking computed on the full corpus.
 
 Score each chunk independently with an integer from 0 to 5 using the rubric. Output only the JSON specified at the end—no hybrid weights, no alpha, no extra text.
 

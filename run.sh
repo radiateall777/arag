@@ -13,15 +13,16 @@ if [ -f .env ]; then
 fi
 
 DATASET_NAME="${1:-novel}"
-MODE="${2:-run}" # run or eval
+MODE="${2:-1}" # 1: run and eval, 2: run only, 3: eval only
 LIMIT="${3:-50}"
 # 第 4 参数或 RUN_TAG：结果 predictions_<tag>.jsonl；续跑须用同一 tag（否则会换文件、从头计已完成）
 TAG="${4:-${RUN_TAG:-}}"
 # 与题目同属一套语料/索引（configs/example.yaml 里默认是 novel，换数据集时必须一致）
 CHUNKS_FILE="data/${DATASET_NAME}/chunks.json"
 INDEX_DIR="data/${DATASET_NAME}/index"
+STRENGTH_WEAK_K="${5:-0.5}"
 
-if [ "$MODE" == "run" ]; then
+if [[ "$MODE" == "1" || "$MODE" == "2" ]]; then
     TAG_ARGS=()
     if [ -n "$TAG" ]; then
         TAG_ARGS=(--tag "$TAG")
@@ -33,10 +34,11 @@ if [ "$MODE" == "run" ]; then
         --index-dir "$INDEX_DIR" \
         --output "results/${DATASET_NAME}/" \
         --limit "$LIMIT" \
+        --strong-weak-k "$STRENGTH_WEAK_K" \
         "${TAG_ARGS[@]}"
 fi
 
-if [ "$MODE" == "eval" ]; then
+if [[ "$MODE" == "3" || "$MODE" == "1" ]]; then
     if [ -n "$TAG" ]; then
         PRED_FILE="results/${DATASET_NAME}/predictions_${TAG}.jsonl"
     else

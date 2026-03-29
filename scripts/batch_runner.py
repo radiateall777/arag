@@ -23,6 +23,7 @@ from threading import Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
 
+import requests
 from tqdm import tqdm
 
 from arag import LLMClient, BaseAgent, ToolRegistry, Config
@@ -63,6 +64,7 @@ class BatchRunner:
         run_tag: Optional[str] = None,
         chunks_file: Optional[str] = None,
         index_dir: Optional[str] = None,
+        strong_weak_k: float = 0.5,
     ):
         self.config = config
         if chunks_file:
@@ -76,6 +78,7 @@ class BatchRunner:
         self.num_workers = num_workers
         self.verbose = verbose
         self.run_tag = sanitize_run_tag(run_tag)
+        self.strong_weak_k = strong_weak_k
 
         if self.run_tag:
             self.predictions_file = self.output_dir / f"predictions_{self.run_tag}.jsonl"
@@ -150,11 +153,15 @@ class BatchRunner:
                     "sentence-transformers not installed, ReadChunk won't work properly"
                 )
         
-        tools.register(ReadChunkTool(
-            chunks_file=chunks_file,
-            llm_client=client,
-            embedding_model=embedding_model
-        ))
+        tools.register(
+            ReadChunkTool(
+                chunks_file=chunks_file,
+                llm_client=client,
+                embedding_model=embedding_model,
+                semantic_search_tool=semantic_search,
+                strong_weak_k=self.strong_weak_k
+            )
+        )
         
         return tools
         
@@ -248,6 +255,10 @@ class BatchRunner:
                 'chunks_read_count': result.get('chunks_read_count', 0),
                 'chunks_read_ids': result.get('chunks_read_ids', [])
             }
+        except requests.RequestException as e:
+            # 连接/超时/HTTP 等 API 传输层错误：不写 predictions jsonl，续跑会重试该题
+            logger.warning("API 请求失败 (qid=%s): %s", qid, e)
+            raise
         except Exception as e:
             return {
                 'qid': qid,
@@ -304,6 +315,8 @@ class BatchRunner:
                     try:
                         result = future.result()
                         self._append_prediction(result)
+                    except requests.RequestException:
+                        pass  # 已在 _process_one 中记录 warning，不写文件
                     except Exception:
                         logger.exception("Error processing %s", qid)
                     pbar.update(1)
@@ -338,6 +351,12 @@ def main():
         default=None,
         help="覆盖配置中的 data.index_dir（语义检索 sentence_index.pkl 所在目录）",
     )
+    parser.add_argument(
+        "--strong-weak-k",
+        type=float,
+        default=0.5,
+        help="Strong/weak 分界 k 值（τ = s₁ − kσ）",
+    )
 
     args = parser.parse_args()
     
@@ -359,6 +378,7 @@ def main():
         run_tag=args.tag,
         chunks_file=args.chunks_file,
         index_dir=args.index_dir,
+        strong_weak_k=args.strong_weak_k,
     )
     
     runner.run()

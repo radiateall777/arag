@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
+import requests
 import tiktoken
 
 from arag.core.context import AgentContext
@@ -60,6 +61,8 @@ class BaseAgent:
             if self.verbose:
                 logger.debug("Forced answer: %s...", final_answer[:200])
                 logger.debug("Total cost: $%.6f", total_cost)
+        except requests.RequestException:
+            raise
         except Exception as e:
             logger.warning("Error getting forced answer: %s", e)
             final_answer = f"Error: {reason} and failed to generate final answer: {e}"
@@ -120,6 +123,8 @@ class BaseAgent:
             
             try:
                 response = self.llm.chat(messages=messages, tools=tool_schemas)
+            except requests.RequestException:
+                raise
             except Exception as e:
                 llm_error = e
                 if self.verbose:
