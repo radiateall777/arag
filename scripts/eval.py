@@ -6,8 +6,13 @@ Usage:
     python scripts/eval.py \
         --predictions results/predictions.jsonl \
         --workers 10
+
+    # 默认启用断点续评：已成功 LLM 判分的行会跳过，仅重试失败项或 pred/gold 有变化的行
+    # 全部重判：
+    python scripts/eval.py -p results/predictions.jsonl --reeval-all
 """
 
+import hashlib
 import os
 import json
 import re
@@ -16,6 +21,9 @@ import argparse
 import logging
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Tuple
+
+import requests
 from tqdm import tqdm
 
 from arag import LLMClient, Config
@@ -44,6 +52,27 @@ def normalize_answer(s):
         return text.lower()
     
     return white_space_fix(remove_articles(remove_punc(lower(s))))
+
+
+def _eval_content_signature(pred_answer: str, gold_answer: str) -> str:
+    """用于判断预测或标准答案是否变化；变化则需重新 LLM 判分。"""
+    h = hashlib.sha256()
+    h.update((pred_answer or "").encode("utf-8"))
+    h.update(b"\xff")
+    h.update((str(gold_answer) if gold_answer is not None else "").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _cache_hit_for_row(pred: Dict[str, Any], pred_answer: str, gold_answer: str) -> bool:
+    """已成功 LLM 判分且 pred/gold 未变，可跳过 API。"""
+    if not (pred_answer and str(pred_answer).strip()):
+        return False
+    if pred.get("eval_judge_ok") is not True:
+        return False
+    stored = pred.get("eval_content_signature")
+    if not stored:
+        return False
+    return stored == _eval_content_signature(pred_answer, gold_answer)
 
 
 class Evaluator:
@@ -91,7 +120,7 @@ Response:"""
             temperature=0.0
         )
         
-        if response.strip().lower() == "correct":
+        if (response or "").strip().lower() == "correct":
             return 1.0
         else:
             return 0.0
@@ -107,47 +136,129 @@ Response:"""
         else:
             return 0
     
-    def evaluate_single(self, idx, prediction):
-        """Evaluate single prediction."""
+    def evaluate_single(
+        self,
+        idx: int,
+        prediction: Dict[str, Any],
+        *,
+        resume: bool,
+    ) -> Tuple[int, float, float, str, bool]:
+        """
+        评测单条。返回 (idx, llm_acc, contain_acc, status, used_llm_api)。
+        used_llm_api=False 表示命中本地缓存，未调用判分 API。
+        """
         pred_answer = prediction.get("pred_answer", "")
         gold_answer = prediction.get("gold_answer") or prediction.get("answer", "")
         
         if not isinstance(pred_answer, str):
-            return idx, 0.0, 0.0, "failed"
+            prediction["eval_judge_ok"] = False
+            prediction.pop("eval_content_signature", None)
+            return idx, 0.0, 0.0, "failed", False
         
         has_answer = pred_answer and pred_answer.strip() != ""
         
+        if resume and has_answer and _cache_hit_for_row(prediction, pred_answer, gold_answer):
+            llm_acc = float(prediction.get("llm_accuracy", 0.0))
+            ca = prediction.get("contain_accuracy", 0)
+            contain_acc = float(ca)
+            status = prediction.get("status") or "answered"
+            return idx, llm_acc, contain_acc, status, False
+        
         if has_answer:
-            llm_acc = self.calculate_llm_accuracy(pred_answer, gold_answer)
-            contain_acc = self.calculate_contain(pred_answer, gold_answer)
+            judge_ok = False
+            try:
+                llm_acc = self.calculate_llm_accuracy(pred_answer, gold_answer)
+                judge_ok = True
+            except requests.Timeout as e:
+                qid = prediction.get("qid") or prediction.get("id")
+                logger.warning(
+                    "LLM judge timeout (idx=%s qid=%s): %s", idx, qid, e
+                )
+                llm_acc = 0.0
+            except requests.RequestException as e:
+                qid = prediction.get("qid") or prediction.get("id")
+                logger.warning(
+                    "LLM judge request failed (idx=%s qid=%s): %s", idx, qid, e
+                )
+                llm_acc = 0.0
+            except Exception as e:
+                qid = prediction.get("qid") or prediction.get("id")
+                logger.warning(
+                    "LLM judge error (idx=%s qid=%s): %s", idx, qid, e
+                )
+                llm_acc = 0.0
+            contain_acc = float(self.calculate_contain(pred_answer, gold_answer))
             status = "answered"
+            prediction["eval_judge_ok"] = judge_ok
+            if judge_ok:
+                prediction["eval_content_signature"] = _eval_content_signature(
+                    pred_answer, gold_answer
+                )
+            else:
+                prediction.pop("eval_content_signature", None)
         else:
             llm_acc = 0.0
-            contain_acc = 0.0
+            contain_acc = float(self.calculate_contain(pred_answer, gold_answer))
             status = "failed"
+            prediction["eval_judge_ok"] = False
+            prediction.pop("eval_content_signature", None)
         
-        return idx, llm_acc, contain_acc, status
+        return idx, llm_acc, contain_acc, status, True
     
-    def evaluate(self, max_workers, output_dir=None):
+    def evaluate(
+        self,
+        max_workers: int,
+        output_dir: str = None,
+        *,
+        resume: bool = True,
+    ) -> Tuple[float, float]:
         """Run evaluation with concurrent processing."""
         llm_scores = [0.0] * len(self.prediction_results)
         contain_scores = [0.0] * len(self.prediction_results)
         statuses = [""] * len(self.prediction_results)
         
+        cached = 0
+        to_run: List[int] = []
+        for idx, pred in enumerate(self.prediction_results):
+            pa = pred.get("pred_answer", "")
+            ga = pred.get("gold_answer") or pred.get("answer", "")
+            if resume and isinstance(pa, str) and pa.strip() and _cache_hit_for_row(pred, pa, ga):
+                llm_scores[idx] = float(pred.get("llm_accuracy", 0.0))
+                ca = pred.get("contain_accuracy", 0)
+                contain_scores[idx] = float(ca)
+                statuses[idx] = pred.get("status") or "answered"
+                pred["llm_accuracy"] = llm_scores[idx]
+                pred["contain_accuracy"] = contain_scores[idx]
+                pred["status"] = statuses[idx]
+                cached += 1
+            else:
+                to_run.append(idx)
+        
+        if cached:
+            logger.info(
+                "Resume: 跳过已成功判分的样本 %s 条，待评测（含失败重试、无答案本地计分）%s 条",
+                cached,
+                len(to_run),
+            )
+        
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
-                executor.submit(self.evaluate_single, idx, pred): idx
-                for idx, pred in enumerate(self.prediction_results)
+                executor.submit(
+                    self.evaluate_single, idx, self.prediction_results[idx], resume=resume
+                ): idx
+                for idx in to_run
             }
             
             completed = 0
-            total_llm_score = 0.0
-            total_contain_score = 0.0
-            answered_count = 0
-            pbar = tqdm(total=len(futures), desc="Evaluating", unit="sample")
+            total = len(self.prediction_results)
+            pbar = tqdm(total=total, desc="Evaluating", unit="sample")
+            for _ in range(cached):
+                pbar.update(1)
+            
+            llm_api_calls = 0
             
             for future in as_completed(futures):
-                idx, llm_acc, contain_acc, status = future.result()
+                idx, llm_acc, contain_acc, status, used_llm = future.result()
                 llm_scores[idx] = llm_acc
                 contain_scores[idx] = contain_acc
                 statuses[idx] = status
@@ -155,28 +266,31 @@ Response:"""
                 self.prediction_results[idx]["contain_accuracy"] = contain_acc
                 self.prediction_results[idx]["status"] = status
                 
-                if status == "answered":
-                    answered_count += 1
-                total_llm_score += llm_acc
-                total_contain_score += contain_acc
-                
+                if used_llm:
+                    llm_api_calls += 1
                 completed += 1
                 
-                if answered_count > 0:
-                    current_llm_acc = total_llm_score / answered_count
-                    current_contain_acc = total_contain_score / answered_count
+                denom = cached + completed
+                answered_total = sum(1 for s in statuses if s == "answered")
+                if answered_total > 0:
+                    current_llm_acc = sum(llm_scores[i] for i, s in enumerate(statuses) if s == "answered") / answered_total
+                    current_contain_acc = sum(contain_scores[i] for i, s in enumerate(statuses) if s == "answered") / answered_total
                 else:
                     current_llm_acc = 0.0
                     current_contain_acc = 0.0
                 
-                answer_rate = answered_count / completed
+                answer_rate = answered_total / denom if denom else 0.0
                 pbar.set_postfix({
                     'Answered': f'{answer_rate:.1%}',
                     'LLM_Acc': f'{current_llm_acc:.3f}',
-                    'Contain': f'{current_contain_acc:.3f}'
+                    'Contain': f'{current_contain_acc:.3f}',
+                    'LLM_API': llm_api_calls,
                 })
                 pbar.update(1)
             pbar.close()
+        
+        if cached and not to_run:
+            logger.info("全部样本均已缓存，未调用判分 API。")
         
         # Statistics
         total_samples = len(self.prediction_results)
@@ -262,20 +376,27 @@ def main():
     parser.add_argument("--predictions", "-p", required=True, help="Predictions file path (.json or .jsonl)")
     parser.add_argument("--workers", "-w", type=int, default=10, help="Number of concurrent workers")
     parser.add_argument("--output", "-o", type=str, default=None, help="Output directory")
+    parser.add_argument(
+        "--reeval-all",
+        action="store_true",
+        help="忽略已有判分缓存，对所有样本重新调用 LLM 判分",
+    )
     
     args = parser.parse_args()
     
     logging.basicConfig(
         level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s'
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
     )
     
-    print(f"\n{'='*60}")
-    print(f"ARAG Evaluation")
-    print(f"{'='*60}")
-    print(f"Predictions: {args.predictions}")
-    print(f"Workers: {args.workers}")
-    print(f"{'='*60}\n")
+    logger.info("%s", "\n" + "=" * 60)
+    logger.info("ARAG Evaluation")
+    logger.info("%s", "=" * 60)
+    logger.info("Predictions: %s", args.predictions)
+    logger.info("Workers: %s", args.workers)
+    logger.info("Resume cache: %s", not args.reeval_all)
+    logger.info("%s", "=" * 60 + "\n")
     
     # Create LLM client from environment variables
     llm_client = LLMClient(
@@ -285,14 +406,18 @@ def main():
     )
     
     evaluator = Evaluator(llm_client, args.predictions)
-    llm_acc, contain_acc = evaluator.evaluate(max_workers=args.workers, output_dir=args.output)
+    llm_acc, contain_acc = evaluator.evaluate(
+        max_workers=args.workers,
+        output_dir=args.output,
+        resume=not args.reeval_all,
+    )
     
-    print(f"\n{'='*60}")
-    print(f"Results")
-    print(f"{'='*60}")
-    print(f"LLM Accuracy: {llm_acc:.4f}")
-    print(f"Contain Accuracy: {contain_acc:.4f}")
-    print(f"{'='*60}\n")
+    logger.info("%s", "\n" + "=" * 60)
+    logger.info("Results")
+    logger.info("%s", "=" * 60)
+    logger.info("LLM Accuracy: %.4f", llm_acc)
+    logger.info("Contain Accuracy: %.4f", contain_acc)
+    logger.info("%s", "=" * 60 + "\n")
 
 
 if __name__ == "__main__":

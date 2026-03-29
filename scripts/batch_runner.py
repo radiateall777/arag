@@ -25,7 +25,10 @@ from arag.tools.keyword_search import KeywordSearchTool
 from arag.tools.semantic_search import SemanticSearchTool
 from arag.tools.read_chunk import ReadChunkTool
 
-logging.basicConfig(level=logging.ERROR)
+logger = logging.getLogger(__name__)
+
+_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+_LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 
 
 class BatchRunner:
@@ -79,7 +82,10 @@ class BatchRunner:
         index_file = Path(index_dir) / "sentence_index.pkl"
         if index_file.exists():
             embedding_config = self.config.get('embedding', {})
-            print(f"Loading embedding model: {embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
+            logger.info(
+                "Loading embedding model: %s",
+                embedding_config.get("model", "sentence-transformers/all-MiniLM-L6-v2"),
+            )
             semantic_search = SemanticSearchTool(
                 chunks_file=chunks_file,
                 index_dir=index_dir,
@@ -88,20 +94,25 @@ class BatchRunner:
             )
             tools.register(semantic_search)
             embedding_model = semantic_search.embedding_model
-            print("Embedding model loaded successfully!")
+            logger.info("Embedding model loaded successfully!")
         else:
-            print(f"Warning: Index not found at {index_file}, semantic search disabled")
+            logger.warning("Index not found at %s, semantic search disabled", index_file)
             # If no semantic search but we still need embedding for ReadChunk MMR
             try:
                 from sentence_transformers import SentenceTransformer
                 embedding_config = self.config.get('embedding', {})
-                print(f"Loading embedding model for ReadChunk MMR: {embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2')}")
+                logger.info(
+                    "Loading embedding model for ReadChunk MMR: %s",
+                    embedding_config.get("model", "sentence-transformers/all-MiniLM-L6-v2"),
+                )
                 embedding_model = SentenceTransformer(
                     embedding_config.get('model', 'sentence-transformers/all-MiniLM-L6-v2'),
                     device=embedding_config.get('device')
                 )
             except ImportError:
-                print("Warning: sentence-transformers not installed, ReadChunk MMR won't work properly")
+                logger.warning(
+                    "sentence-transformers not installed, ReadChunk MMR won't work properly"
+                )
         
         tools.register(ReadChunkTool(
             chunks_file=chunks_file,
@@ -144,7 +155,7 @@ class BatchRunner:
                     except json.JSONDecodeError:
                         continue
         except Exception as e:
-            print(f"Warning: Error loading completed data: {e}")
+            logger.warning("Error loading completed data: %s", e)
         
         return completed_qids
     
@@ -225,15 +236,15 @@ class BatchRunner:
         pending = [q for q in self.questions 
                    if (q.get('qid') or q.get('id')) not in completed_qids]
         
-        print(f"Total questions: {len(self.questions)}")
-        print(f"Completed: {len(completed_qids)}")
-        print(f"Pending: {len(pending)}")
+        logger.info("Total questions: %s", len(self.questions))
+        logger.info("Completed: %s", len(completed_qids))
+        logger.info("Pending: %s", len(pending))
         
         if not pending:
-            print("All questions completed!")
+            logger.info("All questions completed!")
             return
         
-        print(f"Starting with {self.num_workers} workers...")
+        logger.info("Starting with %s workers...", self.num_workers)
         
         with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
             futures = {}
@@ -250,10 +261,10 @@ class BatchRunner:
                         result = future.result()
                         self._append_prediction(result)
                     except Exception as e:
-                        print(f"Error processing {qid}: {e}")
+                        logger.exception("Error processing %s", qid)
                     pbar.update(1)
         
-        print(f"\nResults saved to: {self.predictions_file}")
+        logger.info("Results saved to: %s", self.predictions_file)
 
 
 def main():
@@ -267,6 +278,12 @@ def main():
     
     args = parser.parse_args()
     
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format=_LOG_FORMAT,
+        datefmt=_LOG_DATEFMT,
+    )
+    
     config = Config.from_yaml(args.config)
     
     runner = BatchRunner(
@@ -275,7 +292,7 @@ def main():
         output_dir=args.output,
         limit=args.limit,
         num_workers=args.workers,
-        verbose=True
+        verbose=args.verbose,
     )
     
     runner.run()

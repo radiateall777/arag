@@ -81,6 +81,8 @@ secrets.json
 
 # Test configurations with local paths
 configs/test_*.yaml
+# 本地覆盖配置（可含 api_key，勿提交）
+configs/local.yaml
 
 # OS files
 .DS_Store

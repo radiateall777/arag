@@ -1,22 +1,26 @@
-# ARAG Configuration Example
-# API credentials should be set via environment variables:
-#   ARAG_API_KEY, ARAG_BASE_URL, ARAG_MODEL
+# ARAG 示例配置（可安全提交到 git）
+#
+# 敏感信息不要写在本文件。请使用环境变量或本地 .env（见仓库根目录 .env.example）：
+#   ARAG_API_KEY   （必填）
+#   ARAG_BASE_URL  （可选，默认 OpenAI 官方）
+#   ARAG_MODEL     （可选）
+#
+# 若必须在 YAML 里写 api_key（不推荐），请使用未纳入版本控制的副本，例如：
+#   cp configs/example.yaml configs/local.yaml
+#   在 local.yaml 中填写密钥，并把 configs/local.yaml 加入 .gitignore
 
 llm:
-  # Model settings (can override env vars)
-  model: "gpt-4o-mini-ca"
-  api_key: "sk-U0RcpknLXEhg4qpmCj8cUhbXbRqa3mucsW1eqN1N0556C8WA"
-  base_url: "https://api.chatanywhere.tech/v1"
+  model: "gpt-4o-mini"
+  # 留空则从环境变量 ARAG_API_KEY / ARAG_BASE_URL / ARAG_MODEL 读取
+  api_key: null
+  base_url: null
   temperature: 0.0
   max_tokens: 16384
-  reasoning_effort: "medium"  # For reasoning models (o1, etc.)
+  # reasoning_effort: "medium"  # 部分推理模型需要
 
 embedding:
-  # HuggingFace model name or local model path
-  # We use Qwen3-Embedding-0.6B in our paper
   model: "Qwen/Qwen3-Embedding-0.6B"
-  # model: "/path/to/local/Qwen3-Embedding-0.6B"
-  device: "cuda:0"  # or "cpu"
+  device: "cuda:0"
   batch_size: 16
 
 agent:

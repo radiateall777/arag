@@ -69,6 +69,7 @@ class LLMClient:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.request_timeout = float(os.getenv("ARAG_REQUEST_TIMEOUT", "300"))
         
         if not self.api_key:
             raise ValueError("API key required. Set ARAG_API_KEY environment variable or pass api_key parameter.")
@@ -147,7 +148,9 @@ class LLMClient:
         if self.reasoning_effort:
             payload["reasoning_effort"] = self.reasoning_effort
         
-        response = requests.post(url, headers=headers, json=payload, timeout=300)
+        response = requests.post(
+            url, headers=headers, json=payload, timeout=self.request_timeout
+        )
         response.raise_for_status()
         result = response.json()
         

@@ -14,10 +14,13 @@ import json
 import re
 import pickle
 import argparse
+import logging
 from pathlib import Path
 from typing import List, Dict, Any
 
 from tqdm import tqdm
+
+logger = logging.getLogger(__name__)
 
 
 def split_sentences(text: str) -> List[str]:
@@ -54,15 +57,15 @@ def build_index(
     from sentence_transformers import SentenceTransformer
     
     # Load chunks
-    print(f"Loading chunks from: {chunks_file}")
+    logger.info("Loading chunks from: %s", chunks_file)
     chunks = load_chunks(chunks_file)
-    print(f"Loaded {len(chunks)} chunks")
+    logger.info("Loaded %s chunks", len(chunks))
     
     # Create chunk lookup
     chunk_lookup = {c['id']: c for c in chunks}
     
     # Extract sentences
-    print("Extracting sentences...")
+    logger.info("Extracting sentences...")
     sentences = []
     sentence_to_chunk = []
     
@@ -72,15 +75,15 @@ def build_index(
             sentences.append(sent)
             sentence_to_chunk.append(chunk['id'])
     
-    print(f"Total sentences: {len(sentences)}")
+    logger.info("Total sentences: %s", len(sentences))
     
     # Load model
-    print(f"Loading model: {model_name}")
+    logger.info("Loading model: %s", model_name)
     model = SentenceTransformer(model_name, device=device)
-    print(f"Model loaded. Embedding dimension: {model.get_sentence_embedding_dimension()}")
+    logger.info("Model loaded. Embedding dimension: %s", model.get_sentence_embedding_dimension())
     
     # Encode sentences
-    print("Encoding sentences...")
+    logger.info("Encoding sentences...")
     embeddings = model.encode(
         sentences,
         batch_size=batch_size,
@@ -101,14 +104,14 @@ def build_index(
         'model_name': model_name
     }
     
-    print(f"Saving index to: {index_file}")
+    logger.info("Saving index to: %s", index_file)
     with open(index_file, 'wb') as f:
         pickle.dump(index_data, f)
     
-    print(f"Index built successfully!")
-    print(f"  - Chunks: {len(chunks)}")
-    print(f"  - Sentences: {len(sentences)}")
-    print(f"  - Embedding dim: {embeddings.shape[1]}")
+    logger.info("Index built successfully!")
+    logger.info("  - Chunks: %s", len(chunks))
+    logger.info("  - Sentences: %s", len(sentences))
+    logger.info("  - Embedding dim: %s", embeddings.shape[1])
 
 
 def main():
@@ -121,6 +124,12 @@ def main():
     parser.add_argument("--batch-size", "-b", type=int, default=32, help="Batch size")
     
     args = parser.parse_args()
+    
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     
     build_index(
         chunks_file=args.chunks,

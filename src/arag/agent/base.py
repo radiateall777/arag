@@ -1,6 +1,7 @@
 """Base agent implementation for ARAG."""
 
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 import tiktoken
@@ -8,6 +9,8 @@ import tiktoken
 from arag.core.context import AgentContext
 from arag.core.llm import LLMClient
 from arag.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class BaseAgent:
@@ -55,11 +58,10 @@ class BaseAgent:
             final_answer = response["message"].get("content", "")
             
             if self.verbose:
-                print(f"Forced answer: {final_answer[:200]}...")
-                print(f"Total cost: ${total_cost:.6f}")
+                logger.debug("Forced answer: %s...", final_answer[:200])
+                logger.debug("Total cost: $%.6f", total_cost)
         except Exception as e:
-            if self.verbose:
-                print(f"Error getting forced answer: {e}")
+            logger.warning("Error getting forced answer: %s", e)
             final_answer = f"Error: {reason} and failed to generate final answer: {e}"
         
         return final_answer, total_cost
@@ -78,9 +80,9 @@ class BaseAgent:
         tool_schemas = self.tools.get_all_schemas()
         
         if self.verbose:
-            print(f"\n{'='*60}")
-            print(f"Question: {query}")
-            print(f"{'='*60}\n")
+            logger.debug("%s", "\n" + "=" * 60)
+            logger.debug("Question: %s", query)
+            logger.debug("%s", "=" * 60 + "\n")
         
         for loop_idx in range(self.max_loops):
             loop_count = loop_idx + 1
@@ -88,7 +90,11 @@ class BaseAgent:
             current_tokens = self._calculate_message_tokens(messages)
             if current_tokens > self.max_token_budget:
                 if self.verbose:
-                    print(f"Token budget exceeded ({current_tokens} > {self.max_token_budget}), forcing answer...")
+                    logger.debug(
+                        "Token budget exceeded (%s > %s), forcing answer...",
+                        current_tokens,
+                        self.max_token_budget,
+                    )
                 
                 final_answer, total_cost = self._force_final_answer(
                     messages, context, total_cost, "Token budget exceeded"
@@ -104,14 +110,20 @@ class BaseAgent:
                 }
             
             if self.verbose:
-                print(f"Loop {loop_count}/{self.max_loops} (Tokens: {current_tokens}/{self.max_token_budget})")
+                logger.debug(
+                    "Loop %s/%s (Tokens: %s/%s)",
+                    loop_count,
+                    self.max_loops,
+                    current_tokens,
+                    self.max_token_budget,
+                )
             
             try:
                 response = self.llm.chat(messages=messages, tools=tool_schemas)
             except Exception as e:
                 llm_error = e
                 if self.verbose:
-                    print(f"LLM error: {e}")
+                    logger.debug("LLM error: %s", e)
                 break
             
             total_cost += response["cost"]
@@ -119,7 +131,7 @@ class BaseAgent:
             messages.append(message)
             
             if self.verbose and message.get("content"):
-                print(f"Assistant: {message['content'][:200]}...")
+                logger.debug("Assistant: %s...", str(message["content"])[:200])
             
             tool_calls = message.get("tool_calls")
             if not tool_calls:
@@ -142,8 +154,8 @@ class BaseAgent:
                     func_args = {}
                 
                 if self.verbose:
-                    print(f"Tool: {func_name}")
-                    print(f"  Args: {func_args}")
+                    logger.debug("Tool: %s", func_name)
+                    logger.debug("  Args: %s", func_args)
                 
                 try:
                     tool_result, tool_log = self.tools.execute(func_name, context, **func_args)
@@ -153,10 +165,10 @@ class BaseAgent:
                 
                 if self.verbose:
                     output_preview = tool_result[:300] + "..." if len(tool_result) > 300 else tool_result
-                    print(f"  Result: {output_preview}")
+                    logger.debug("  Result: %s", output_preview)
                     if tool_log.get("retrieved_tokens", 0) > 0:
-                        print(f"  Tokens: {tool_log['retrieved_tokens']}")
-                    print()
+                        logger.debug("  Tokens: %s", tool_log["retrieved_tokens"])
+                    logger.debug("")
                 
                 messages.append({
                     "role": "tool",
@@ -176,6 +188,7 @@ class BaseAgent:
         
         # LLM failed mid-run — do not misreport as "max loops exceeded"
         if llm_error is not None:
+            logger.warning("LLM request failed: %s", llm_error)
             return {
                 "answer": f"Error: LLM request failed: {llm_error}",
                 "trajectory": trajectory,
@@ -187,7 +200,7 @@ class BaseAgent:
         
         # Max loops reached - force final answer
         if self.verbose:
-            print(f"Max loops reached ({self.max_loops}), forcing answer...")
+            logger.debug("Max loops reached (%s), forcing answer...", self.max_loops)
         
         final_answer, total_cost = self._force_final_answer(
             messages, context, total_cost, "Maximum loops exceeded"
